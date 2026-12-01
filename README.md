@@ -13,6 +13,7 @@ forward-only SQL migrations.
 - `db/roles.sql` development/CI role provisioning (production roles come from the secret manager).
 - `src/auth` doc 27 endpoints. All auth data access goes through `SECURITY DEFINER`
   functions owned by the non-login role `mf_fn_auth` (doc 51).
+- `src/program` enrollment changes, task events and safety hold (S4-04).
 - `src/export`, `src/account`, `src/worker` export, account deletion and the
   background workers (export, purge, artifact cleanup), through functions owned
   by `mf_fn_export` / `mf_fn_deletion`.
