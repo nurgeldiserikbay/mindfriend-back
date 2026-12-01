@@ -24,7 +24,9 @@ export type DigestPurpose =
   | 'credential'
   | 'operation'
   | 'request'
-  | 'network';
+  | 'network'
+  | 'cursor'
+  | 'payload';
 
 export class Keys {
   private readonly digestKey: Buffer;

@@ -1,4 +1,9 @@
-import { Pool, PoolClient } from 'pg';
+import { Pool, PoolClient, types } from 'pg';
+
+// Local dates stay ISO strings; numerics and feed cursors fit in a double.
+types.setTypeParser(1082, (v) => v);
+types.setTypeParser(1700, (v) => Number(v));
+types.setTypeParser(20, (v) => Number(v));
 
 /**
  * Two credentials, two pools (doc 47): the auth service may only call

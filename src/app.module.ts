@@ -9,6 +9,8 @@ import { Config } from './config';
 import { Keys } from './crypto/keys';
 import { Database } from './db/database';
 import { HealthController } from './health/health.controller';
+import { SyncController } from './sync/sync.controller';
+import { SyncService } from './sync/sync.service';
 import { CONFIG, DATABASE, KEYS } from './tokens';
 
 export interface AppDeps {
@@ -22,7 +24,7 @@ export class AppModule {
   static create({ config, database, mailer }: AppDeps): DynamicModule {
     return {
       module: AppModule,
-      controllers: [AuthController, HealthController],
+      controllers: [AuthController, HealthController, SyncController],
       providers: [
         { provide: CONFIG, useValue: config },
         {
@@ -48,6 +50,7 @@ export class AppModule {
         },
         { provide: APP_FILTER, useClass: ErrorFilter },
         AuthService,
+        SyncService,
         SessionGuard,
       ],
     };
