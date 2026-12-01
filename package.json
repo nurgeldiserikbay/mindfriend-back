@@ -16,7 +16,8 @@
     "format:check": "prettier --check \"{src,test}/**/*.ts\"",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "jest --runInBand",
-    "worker": "node dist/worker/main.js"
+    "worker": "node dist/worker/main.js",
+    "restore-gate": "node dist/recovery/cli.js"
   },
   "dependencies": {
     "@nestjs/common": "^11.2.12",

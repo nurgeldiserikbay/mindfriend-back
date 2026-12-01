@@ -124,3 +124,69 @@ restore replay and recovery gate (doc 53 DR-*).
   uploads; `deletion_job` needs the request key digest for exact retry.
 - C42 Export, deletion and lease functions need `mf_fn_export` and
   `mf_fn_deletion` owners and two worker logins not named in doc 47.
+
+# S4-03b Retention purge and restore replay
+
+Migration `0007_retention_recovery.sql`; docs 50 and 53.
+
+## Retention purge
+
+`retention_purge(limit, grace, feedAge, receiptAge)` (worker loop
+`retention`), bounded per item and idempotent (RET-07):
+
+| Item | Removed when |
+|---|---|
+| OTP challenge | expiry + 24 h |
+| Pending enrollment | expired or consumed (RET-15) |
+| Refresh retry, auth replay | expired (read paths already refuse them: RET-18) |
+| Snapshot and import staging | expired |
+| Download token digest | expiry + 24 h |
+| Pending export | past expiry → `expired`, intents due; failed/expired jobs removed once the artifact is verified gone |
+| Refresh history, session | 24 h after the family's absolute expiry |
+| Idempotency receipts | older than 90 days |
+| Change feed | older than 90 days, per owner under the feed lock; the retention floor moves so older cursors reset (RET-04) |
+| Cleanup receipts | 30 days after verified deletion |
+| Deletion job and ledger row | after `retain_until`, only once live purge is complete (PF-16) |
+
+## Independent deletion ledger
+
+`DELETE /v1/me` is acknowledged only after the entry is appended to an
+independent ledger (append-only, contiguous sequence, each entry HMAC'd and
+chained to the previous). A failed append answers 503; the same key retried
+appends once (idempotent per owner). The ledger sequence is mirrored into
+`recovery_state` so a backup records how far it is covered. Only a file
+ledger exists (`LEDGER_PATH`, created at deployment); production refuses it
+until an independent store is chosen.
+
+## Restore gate
+
+`npm run restore-gate` (`src/recovery/restore.ts`) on an isolated restore:
+verify the ledger (missing, gap or tampering → exit 1 before any change:
+DR04, DR17, RET-12), then `recovery_invalidate()` revokes every session and
+refresh family, drops retry ciphertext, replays, enrollment credentials,
+challenges, download tokens, snapshot and import staging, never republishes
+restored exports (completed → expired, pending → cancelled), re-verifies
+every cleanup receipt, clears all leases and bumps the generation (DR06,
+DR09, DR13–DR16). Then every ledger entry after the backup's watermark is
+replayed in sequence (`recovery_replay_deletion`: deletion wins, a gap
+raises, a repeat is a no-op: DR01, DR03, DR05). The gate fails unless the
+replay reaches the cutoff. Switching traffic is infrastructure and stays an
+owner/ops step.
+
+Tests (11 new): RET-01, RET-15, RET-18, RET-04, RET-07, PF-16, ledger
+acknowledgement and outage, DR01/DR03/DR06/RET-06, DR13–DR16, DR04/RET-12,
+DR17.
+
+## Still open
+
+- Independent ledger provider and atomic cutover/fencing mechanism (doc 53).
+- DR02 (purpose consent revocation replay) needs consent revocations in the
+  ledger; today a restore re-revokes sessions, so the client re-syncs consent
+  state before any upload.
+- DR08 content revocation reconciliation arrives with signed content (S5).
+- DR10–DR12 are drills on real backups, not unit tests.
+
+## Contract gaps
+
+- C43 `recovery_state` (generation, ledger watermark) is not in the reference
+  DDL.

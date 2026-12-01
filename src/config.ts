@@ -28,6 +28,9 @@ const schema = z.object({
   /** No object storage provider/region is chosen yet (owner decision); dev/test use a directory. */
   ARTIFACT_STORE: z.enum(['filesystem']).default('filesystem'),
   ARTIFACT_DIR: z.string().default('artifacts'),
+  /** Independent deletion ledger; provider is an owner decision (doc 53). */
+  LEDGER_STORE: z.enum(['filesystem']).default('filesystem'),
+  LEDGER_PATH: z.string().default('ledger/deletions.jsonl'),
 });
 
 export type Config = z.infer<typeof schema>;
@@ -43,6 +46,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   ) {
     throw new Error(
       'filesystem artifact store is not allowed in production; the object storage provider is an owner decision',
+    );
+  }
+  if (
+    config.NODE_ENV === 'production' &&
+    config.LEDGER_STORE === 'filesystem'
+  ) {
+    throw new Error(
+      'filesystem deletion ledger is not allowed in production; independent ledger storage is an owner decision',
     );
   }
   if (!config.MAIL_TRANSPORT) {
@@ -75,9 +86,16 @@ export const LifecyclePolicy = {
   downloadTokenTtl: '5 minutes',
   /** Ledger outlives the 30-day encrypted backups it must be replayed into. */
   ledgerRetain: '60 days',
+  ledgerRetainMs: 60 * 24 * 3600 * 1000,
   leaseFor: '60 seconds',
   exportPageSize: 500,
   /** Uncompressed archive bound; larger exports fail with too_large. */
   exportMaxBytes: 50 * 1024 * 1024,
   purgeBatch: 500,
+  /** Grace after expiry before staging/tokens/challenges are removed. */
+  purgeGrace: '24 hours',
+  /** Change feed and idempotency receipts. */
+  feedRetention: '90 days',
+  /** Verified cleanup receipts. */
+  receiptRetention: '30 days',
 } as const;

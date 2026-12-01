@@ -21,18 +21,37 @@ import {
   ArtifactStore,
   FilesystemArtifactStore,
 } from './storage/artifact-store';
-import { ARTIFACT_STORE, CONFIG, DATABASE, KEYS } from './tokens';
+import { DeletionLedger, FileDeletionLedger } from './recovery/ledger';
+import {
+  ARTIFACT_STORE,
+  CONFIG,
+  DATABASE,
+  DELETION_LEDGER,
+  KEYS,
+} from './tokens';
 
 export interface AppDeps {
   config: Config;
   database?: Database;
   mailer?: OtpMailer;
   store?: ArtifactStore;
+  ledger?: DeletionLedger;
 }
 
 @Module({})
 export class AppModule {
-  static create({ config, database, mailer, store }: AppDeps): DynamicModule {
+  static create({
+    config,
+    database,
+    mailer,
+    store,
+    ledger,
+  }: AppDeps): DynamicModule {
+    const keys = new Keys(
+      config.MF_DIGEST_KEY,
+      config.MF_DATA_KEY,
+      config.MF_ACCESS_KEY,
+    );
     return {
       module: AppModule,
       controllers: [
@@ -54,13 +73,10 @@ export class AppModule {
               config.DATABASE_URL_USER,
             ),
         },
+        { provide: KEYS, useValue: keys },
         {
-          provide: KEYS,
-          useValue: new Keys(
-            config.MF_DIGEST_KEY,
-            config.MF_DATA_KEY,
-            config.MF_ACCESS_KEY,
-          ),
+          provide: DELETION_LEDGER,
+          useValue: ledger ?? new FileDeletionLedger(config.LEDGER_PATH, keys),
         },
         {
           provide: OTP_MAILER,

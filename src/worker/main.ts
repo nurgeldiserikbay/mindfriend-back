@@ -5,6 +5,7 @@ import { Keys } from '../crypto/keys';
 import { FilesystemArtifactStore } from '../storage/artifact-store';
 import { CleanupWorker, DeletionWorker } from './deletion-worker';
 import { ExportWorker } from './export-worker';
+import { RetentionWorker } from './retention-worker';
 
 const schema = z.object({
   NODE_ENV: z
@@ -46,6 +47,10 @@ async function main() {
       run: () => new ExportWorker(exportPool, keys, store).runOnce(),
     },
     { name: 'deletion', run: () => new DeletionWorker(deletionPool).runOnce() },
+    {
+      name: 'retention',
+      run: () => new RetentionWorker(deletionPool).runOnce(),
+    },
     {
       name: 'cleanup',
       run: () => new CleanupWorker(deletionPool, store).runOnce(),

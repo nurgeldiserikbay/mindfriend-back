@@ -38,5 +38,7 @@ Workers: `npm run worker` with `DATABASE_URL_EXPORT_WORKER`,
 filesystem artifact store exists; production refuses it until an object
 storage provider is chosen.
 
+Restore: `npm run restore-gate` (see `docs/s4-03-export-deletion.md`).
+
 Status and open decisions: `docs/s4-01-auth.md`, `docs/s4-02-sync.md`,
 `docs/s4-03-export-deletion.md`.

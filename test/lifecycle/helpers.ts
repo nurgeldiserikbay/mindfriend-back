@@ -10,6 +10,7 @@ import {
   FilesystemArtifactStore,
 } from '../../src/storage/artifact-store';
 import { Keys } from '../../src/crypto/keys';
+import { FileDeletionLedger } from '../../src/recovery/ledger';
 import { ExportWorker } from '../../src/worker/export-worker';
 import {
   CleanupWorker,
@@ -34,6 +35,8 @@ export interface Env {
   exportPool: Pool;
   deletionPool: Pool;
   keys: Keys;
+  ledger: FileDeletionLedger;
+  ledgerPath: string;
   exportWorker(): ExportWorker;
   deletionWorker(): DeletionWorker;
   cleanupWorker(store?: ArtifactStore): CleanupWorker;
@@ -42,7 +45,8 @@ export interface Env {
 
 export async function createEnv(): Promise<Env> {
   const dir = mkdtempSync(join(tmpdir(), 'mf-artifacts-'));
-  const t = await createTestApp({ ARTIFACT_DIR: dir });
+  const ledgerPath = join(dir, 'ledger', 'deletions.jsonl');
+  const t = await createTestApp({ ARTIFACT_DIR: dir, LEDGER_PATH: ledgerPath });
   const store = new FlakyStore(dir);
   // The app reads ARTIFACT_DIR; the workers write through [store] to it.
   const exportPool = new Pool({ connectionString: t.db.exportWorkerUrl });
@@ -52,7 +56,11 @@ export async function createEnv(): Promise<Env> {
     t.config.MF_DATA_KEY,
     t.config.MF_ACCESS_KEY,
   );
+  const ledger = new FileDeletionLedger(ledgerPath, keys);
+  await ledger.init();
   return {
+    ledger,
+    ledgerPath,
     t,
     store,
     exportPool,
