@@ -83,11 +83,8 @@ export const SupportedChange = z.discriminatedUnion('kind', [
   op('journalEntry', JournalSync),
 ]);
 
-export const PendingKinds = [
-  'taskEvent',
-  'enrollmentChange',
-  'taskCreate',
-] as const;
+/** Needs published catalogue and server scheduling (S5). */
+export const PendingKinds = ['taskCreate'] as const;
 
 /** Envelope check only; each change is validated on its own. */
 export const SyncRequest = z.strictObject({

@@ -7,6 +7,8 @@ import { Keys } from '../crypto/keys';
 import { Database } from '../db/database';
 import type { SessionContext } from '../auth/auth.service';
 import { DATABASE, KEYS } from '../tokens';
+import { Outcome, ProgramService } from '../program/program.service';
+import { EnrollmentChange, TaskEvent } from '../program/schemas';
 import {
   appendChange,
   consentState,
@@ -31,6 +33,8 @@ export interface SyncResult {
 }
 
 const PAGE = 100;
+const uuidRe =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Feed entity type ↔ table and wire payload. */
 const TABLES = {
@@ -47,6 +51,7 @@ export class SyncService {
   constructor(
     @Inject(DATABASE) private readonly db: Database,
     @Inject(KEYS) private readonly keys: Keys,
+    private readonly program: ProgramService,
   ) {
     this.cursors = new CursorCodec(keys);
   }
@@ -177,6 +182,8 @@ export class SyncService {
     });
     // Dependent operations stop after a failure on the same entity (SYNC-04).
     if (blocked.has(raw.entityId)) return result('conflict');
+    if (raw.kind === 'taskEvent' || raw.kind === 'enrollmentChange')
+      return this.applyProgram(ownerId, raw, result);
     if ((PendingKinds as readonly string[]).includes(raw.kind))
       return result('invalid');
     const parsed = SupportedChange.safeParse(raw);
@@ -226,6 +233,64 @@ export class SyncService {
       );
       return result('applied', revision);
     });
+  }
+
+  /**
+   * taskEvent / enrollmentChange through the batch: nested operation id and
+   * expected version must equal the envelope (SYNC-02); the operation and
+   * its idempotency record are shared with the direct routes (SYNC-01).
+   */
+  private async applyProgram(
+    ownerId: string,
+    raw: { operationId: string; entityId: string; kind: string },
+    result: (status: SyncStatus, revision?: number | null) => SyncResult,
+  ): Promise<SyncResult> {
+    const env = raw as typeof raw & {
+      baseRevision?: unknown;
+      payload?: unknown;
+    };
+    const parsed =
+      raw.kind === 'taskEvent'
+        ? TaskEvent.safeParse(env.payload)
+        : EnrollmentChange.safeParse(env.payload);
+    if (!parsed.success || !uuidRe.test(raw.entityId)) return result('invalid');
+    const payload = parsed.data;
+    if (payload.expectedVersion !== env.baseRevision) return result('invalid');
+    if (
+      raw.kind === 'taskEvent' &&
+      (payload as TaskEvent).operationId !== raw.operationId
+    ) {
+      return result('invalid');
+    }
+    const out: Outcome<unknown> = await this.db.asOwner(ownerId, async (c) => {
+      await lockFeed(c, ownerId);
+      if (!(await consentState(c, ownerId)).sync) {
+        return { kind: 'invalid', code: 'consent_revoked' };
+      }
+      return raw.kind === 'taskEvent'
+        ? this.program.taskEvent(c, ownerId, raw.entityId, payload as TaskEvent)
+        : this.program.changeEnrollment(
+            c,
+            ownerId,
+            raw.entityId,
+            raw.operationId,
+            payload as EnrollmentChange,
+          );
+    });
+    switch (out.kind) {
+      case 'applied':
+        return result('applied', out.revision);
+      case 'duplicate':
+        return result('duplicate', out.revision);
+      case 'conflict':
+        return result('conflict', out.revision);
+      case 'invalid':
+        return result(
+          out.code === 'consent_revoked' ? 'consent_revoked' : 'invalid',
+        );
+      default:
+        return result('invalid');
+    }
   }
 
   /** Server-side checks the schema cannot express (zone, day length). */

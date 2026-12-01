@@ -17,6 +17,8 @@ import { ImportService } from './importer/import.service';
 import { ExportController } from './export/export.controller';
 import { ExportService } from './export/export.service';
 import { AccountController } from './account/account.controller';
+import { ProgramController } from './program/program.controller';
+import { ProgramService } from './program/program.service';
 import {
   ArtifactStore,
   FilesystemArtifactStore,
@@ -61,6 +63,7 @@ export class AppModule {
         ImportController,
         ExportController,
         AccountController,
+        ProgramController,
       ],
       providers: [
         { provide: CONFIG, useValue: config },
@@ -92,6 +95,7 @@ export class AppModule {
         SnapshotService,
         ImportService,
         ExportService,
+        ProgramService,
         SessionGuard,
       ],
     };

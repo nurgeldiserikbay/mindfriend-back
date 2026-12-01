@@ -1,4 +1,5 @@
 import type { PoolClient } from 'pg';
+import { taskView } from '../program/program.service';
 
 export interface RemoteChange {
   entityId: string;
@@ -115,13 +116,7 @@ export async function currentEntity(
       return r
         ? {
             revision: r.revision,
-            payload: {
-              id: r.id,
-              cardId: r.card_id,
-              localDate: r.local_date,
-              status: r.effective_status,
-              revision: r.revision,
-            },
+            payload: { ...taskView(r) },
           }
         : null;
     }
