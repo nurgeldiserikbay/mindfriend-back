@@ -1,0 +1,29 @@
+import 'reflect-metadata';
+import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
+import { AppModule } from './app.module';
+import { loadConfig } from './config';
+
+export function configure(app: NestExpressApplication) {
+  app.disable('x-powered-by');
+  // Small JSON bodies only; nothing here takes free text.
+  app.useBodyParser('json', { limit: '16kb' });
+  app.set('trust proxy', false);
+  return app;
+}
+
+async function bootstrap() {
+  const config = loadConfig();
+  // No request logging: bodies carry codes, tokens and e-mail (INF05).
+  const app = await NestFactory.create<NestExpressApplication>(
+    AppModule.create({ config }),
+    { logger: ['error', 'warn'], bodyParser: false },
+  );
+  configure(app);
+  app.enableShutdownHooks();
+  await app.listen(config.PORT);
+}
+
+if (require.main === module) {
+  void bootstrap();
+}
