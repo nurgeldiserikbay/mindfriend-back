@@ -5,6 +5,13 @@ types.setTypeParser(1082, (v) => v);
 types.setTypeParser(1700, (v) => Number(v));
 types.setTypeParser(20, (v) => Number(v));
 
+/** The account is being deleted (or gone); callers map this to 401. */
+export class OwnerInactiveError extends Error {
+  constructor() {
+    super('owner_inactive');
+  }
+}
+
 /**
  * Two credentials, two pools (doc 47): the auth service may only call
  * scoped auth functions; the user runtime works under RLS with a
@@ -34,6 +41,11 @@ export class Database {
       await client.query("SELECT set_config('app.owner_id', $1, true)", [
         ownerId,
       ]);
+      // Share-locks the account row: serializes with deletion (doc 50).
+      const live = await client.query<{ ok: boolean }>(
+        'SELECT public.owner_lock_active() AS ok',
+      );
+      if (!live.rows[0]?.ok) throw new OwnerInactiveError();
       const result = await fn(client);
       await client.query('COMMIT');
       return result;

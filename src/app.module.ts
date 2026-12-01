@@ -14,17 +14,25 @@ import { SyncService } from './sync/sync.service';
 import { SnapshotService } from './sync/snapshot.service';
 import { ImportController } from './importer/import.controller';
 import { ImportService } from './importer/import.service';
-import { CONFIG, DATABASE, KEYS } from './tokens';
+import { ExportController } from './export/export.controller';
+import { ExportService } from './export/export.service';
+import { AccountController } from './account/account.controller';
+import {
+  ArtifactStore,
+  FilesystemArtifactStore,
+} from './storage/artifact-store';
+import { ARTIFACT_STORE, CONFIG, DATABASE, KEYS } from './tokens';
 
 export interface AppDeps {
   config: Config;
   database?: Database;
   mailer?: OtpMailer;
+  store?: ArtifactStore;
 }
 
 @Module({})
 export class AppModule {
-  static create({ config, database, mailer }: AppDeps): DynamicModule {
+  static create({ config, database, mailer, store }: AppDeps): DynamicModule {
     return {
       module: AppModule,
       controllers: [
@@ -32,6 +40,8 @@ export class AppModule {
         HealthController,
         SyncController,
         ImportController,
+        ExportController,
+        AccountController,
       ],
       providers: [
         { provide: CONFIG, useValue: config },
@@ -56,11 +66,16 @@ export class AppModule {
           provide: OTP_MAILER,
           useValue: mailer ?? new OutboxMailer(config.MAIL_OUTBOX_DIR),
         },
+        {
+          provide: ARTIFACT_STORE,
+          useValue: store ?? new FilesystemArtifactStore(config.ARTIFACT_DIR),
+        },
         { provide: APP_FILTER, useClass: ErrorFilter },
         AuthService,
         SyncService,
         SnapshotService,
         ImportService,
+        ExportService,
         SessionGuard,
       ],
     };

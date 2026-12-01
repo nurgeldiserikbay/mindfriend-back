@@ -25,6 +25,9 @@ const schema = z.object({
   AUTH_IP_CHALLENGES_PER_10MIN: z.coerce.number().int().positive().default(20),
   AUTH_IP_VERIFIES_PER_10MIN: z.coerce.number().int().positive().default(60),
   DB_PROBE_TIMEOUT_MS: z.coerce.number().int().positive().default(1000),
+  /** No object storage provider/region is chosen yet (owner decision); dev/test use a directory. */
+  ARTIFACT_STORE: z.enum(['filesystem']).default('filesystem'),
+  ARTIFACT_DIR: z.string().default('artifacts'),
 });
 
 export type Config = z.infer<typeof schema>;
@@ -33,6 +36,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const config = schema.parse(env);
   if (config.NODE_ENV === 'production' && config.MAIL_TRANSPORT === 'outbox') {
     throw new Error('outbox mail transport is not allowed in production');
+  }
+  if (
+    config.NODE_ENV === 'production' &&
+    config.ARTIFACT_STORE === 'filesystem'
+  ) {
+    throw new Error(
+      'filesystem artifact store is not allowed in production; the object storage provider is an owner decision',
+    );
   }
   if (!config.MAIL_TRANSPORT) {
     throw new Error(
@@ -56,4 +67,17 @@ export const AuthPolicy = {
   recentAuth: '10 minutes',
   retryWindow: '30 seconds',
   challengeReplayTtl: '10 minutes',
+} as const;
+
+/** Proposed defaults from docs 50 and 51; need owner/legal/security approval. */
+export const LifecyclePolicy = {
+  exportTtl: '24 hours',
+  downloadTokenTtl: '5 minutes',
+  /** Ledger outlives the 30-day encrypted backups it must be replayed into. */
+  ledgerRetain: '60 days',
+  leaseFor: '60 seconds',
+  exportPageSize: 500,
+  /** Uncompressed archive bound; larger exports fail with too_large. */
+  exportMaxBytes: 50 * 1024 * 1024,
+  purgeBatch: 500,
 } as const;
