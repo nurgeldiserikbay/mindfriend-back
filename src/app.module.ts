@@ -17,6 +17,7 @@ import { ImportService } from './importer/import.service';
 import { ExportController } from './export/export.controller';
 import { ExportService } from './export/export.service';
 import { AccountController } from './account/account.controller';
+import { CatalogController } from './catalog/catalog.controller';
 import { ProgramController } from './program/program.controller';
 import { ProgramService } from './program/program.service';
 import {
@@ -64,6 +65,7 @@ export class AppModule {
         ExportController,
         AccountController,
         ProgramController,
+        CatalogController,
       ],
       providers: [
         { provide: CONFIG, useValue: config },
