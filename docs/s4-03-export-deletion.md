@@ -1,0 +1,126 @@
+# S4-03a Export, account deletion, artifact cleanup
+
+Docs: 50 (retention and deletion contract, purge manifest, durable object
+cleanup), 51 (privileged functions, export issuance and redemption), 27
+(recent authentication). Migration `0006_export_deletion.sql`.
+
+## Boundaries
+
+Every lifecycle path is a `SECURITY DEFINER` function with a fixed
+`search_path`, owned by a non-login role with narrow RLS policies:
+
+| Owner | Functions | Callers |
+|---|---|---|
+| `mf_fn_export` | `export_request`, `export_status`, `export_issue_token`, `export_redeem`, `export_stream_check` | `mf_auth_service` (API) |
+| `mf_fn_export` | `export_claim`, `export_heartbeat`, `export_read_page`, `export_begin_upload`, `export_finish`, `export_fail` | `mf_export_worker` |
+| `mf_fn_deletion` | `account_request_deletion` | `mf_auth_service` |
+| `mf_fn_deletion` | `deletion_claim`, `deletion_heartbeat`, `deletion_purge_batch`, `deletion_finish`, `deletion_release`, `cleanup_claim`, `cleanup_done` | `mf_deletion_worker` |
+| `mf_fn_deletion` | `owner_lock_active` | `mf_user_runtime` |
+
+No function takes an owner id: the API passes session and device ids, the
+workers pass job and lease ids. Nothing has PUBLIC execute; no runtime or
+worker login can read lifecycle tables directly (tested).
+
+New logins in `db/roles.sql`: `mf_worker_export`, `mf_worker_deletion`.
+Worker process: `npm run worker` (`src/worker/main.ts`) with
+`DATABASE_URL_EXPORT_WORKER`, `DATABASE_URL_DELETION_WORKER`, the three keys
+and `ARTIFACT_DIR`.
+
+## Export
+
+- `POST /v1/me/export` (recent auth ≤ 10 min): one pending job per owner; an
+  exact retry or a new key while pending returns the running job. The job
+  records the sync and diary consent revisions it was created under.
+- Worker: lease 60 s with `SKIP LOCKED`, heartbeat per page; every page
+  rechecks lease, active account and consent revisions. A changed revision
+  (revoke, even if regranted) fails the job `consent_changed` (RET-02, RET-10).
+  Journal ciphertext stays device-encrypted and is included only while both
+  sync and diary sync are granted. The archive is a ZIP (`manifest.json`,
+  `account.json` with the decrypted e-mail, one JSON file per category, no
+  owner ids), sealed with AES-256-GCM under the data key and bound to its
+  object key. Upload intent is registered in `artifact_cleanup` before the
+  write; a stale lease can neither read nor publish, and its object is due for
+  cleanup (PF-05, RET-25).
+- `POST /v1/me/export/{id}/download` (recent auth): random token, only its
+  keyed digest stored, expiry `min(now + 5 min, job expiry)`, bound to session
+  and device. Exact replay of the same Idempotency-Key returns the same token
+  from an encrypted receipt while it is live and unused; afterwards 409
+  `download_token_used`, never a second token. `Cache-Control: no-store`.
+- `POST /v1/me/export/{id}/redeem` (recent auth): consumption commits before
+  any byte; one of concurrent requests wins (PF-32); used, expired or unknown
+  tokens answer 409 `download_token_invalid`. The archive is verified against
+  its SHA-256 digest, decrypted and streamed in 64 KiB chunks with an
+  authorization recheck every 1 MiB; revocation ends the stream (PF-36).
+
+## Deletion
+
+- `DELETE /v1/me` (recent auth): one transaction under the identity lock and
+  the account row lock marks the account `deleting`, writes `deletion_job` and
+  the minimal `deletion_ledger` row (owner id, timestamps, retain-until),
+  revokes every session family and refresh history, deletes retry ciphertext
+  and auth replays, consumes pending enrollment credentials and challenges for
+  the identity, deletes download tokens, cancels pending exports and makes all
+  artifacts due for cleanup.
+- Exact retry (RET-13): the requesting session was revoked by the request
+  itself, so the route verifies only the access token signature and lets the
+  function accept a replay from exactly that session with the same key.
+- Serialization (RET-09): every user-runtime transaction calls
+  `owner_lock_active()`, which share-locks the account row and requires it
+  active; deletion takes the row exclusively. A deleting account gets 401 on
+  every route, refresh included.
+- Purge worker: bounded batches (500 rows) in the doc 50 manifest order
+  (`deletion_manifest()`): identity credentials, export tokens/jobs after
+  durable artifact handoff, snapshots, retries, refresh history, sessions,
+  program state, remaining owner records, device, account. Lease-fenced;
+  a crashed worker's lease expires and another worker continues (RET-29).
+- `deletion_finish` completes only when no row with the owner id is left in
+  any table found from the catalog (not the manifest) and every artifact is
+  verified deleted (RET-26); then `live_purged_at` is recorded. Job and ledger
+  have no account FK and survive.
+
+## Artifact cleanup
+
+`artifact_cleanup` holds every object key from upload intent on: due at job
+expiry, or immediately on failure, cancellation, deletion or a lost lease.
+The worker deletes, then checks absence; verification is refused while an
+upload may still land (`upload_until`) and failures back off exponentially
+up to one hour (RET-24, RET-25). A live, deliverable export is never removed.
+After verified removal an expired job loses its object reference and reads
+`expired`.
+
+## Tests (26 new)
+
+Export: flow and archive content, PF-32/35 single redemption, download
+idempotency, PF-33, recent auth on all three routes, not-ready/foreign/unknown
+jobs, PF-34, RET-02/RET-10, journal exclusion, PF-36 stream check, PF-04
+concurrent claim, PF-05/06 stale lease and late upload, live vs expired
+cleanup, RET-24, RET-25.
+Deletion: recent auth, AUTH-16/RET-19 revocation and closed paths, RET-13,
+PF-08/RET-03, RET-09 serialization, RET-14/RET-16, RET-27/28/PF-10 full purge
+with unrelated owner and catalog preserved, RET-26, RET-29, RET-30 manifest vs
+schema, PF-11/PF-12 privileges.
+
+## Owner decisions (deployment blockers)
+
+- Object storage provider and region, including how "all versions deleted" is
+  verified. Only a filesystem store exists; production refuses to start.
+- Proposed values: export lifetime 24 h, download token 5 min, export size
+  cap 50 MiB uncompressed, ledger retention 60 days (covers 30-day backups),
+  worker lease 60 s, purge batch 500. All need owner/legal/security approval.
+
+## Next (S4-03b)
+
+Retention purge of expired staging, tokens, challenges, retries, feed and
+idempotency receipts; independent deletion ledger outside the database;
+restore replay and recovery gate (doc 53 DR-*).
+
+## Contract gaps
+
+- C39 `export_job` needs consent revisions, artifact digest/size,
+  completion time, failure reason and an idempotency key digest.
+- C40 `export_token` needs session, device, idempotency key, request digest
+  and the sealed issuance result for exact replay.
+- C41 `artifact_cleanup` needs `job_id` and an upload deadline to fence late
+  uploads; `deletion_job` needs the request key digest for exact retry.
+- C42 Export, deletion and lease functions need `mf_fn_export` and
+  `mf_fn_deletion` owners and two worker logins not named in doc 47.

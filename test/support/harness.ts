@@ -32,6 +32,8 @@ export interface TestDb {
   migratorUrl: string;
   userUrl: string;
   authUrl: string;
+  exportWorkerUrl: string;
+  deletionWorkerUrl: string;
   drop(): Promise<void>;
 }
 
@@ -47,10 +49,17 @@ export async function createTestDb(): Promise<TestDb> {
       `api_user_pw=${PW}`,
       '-v',
       `api_auth_pw=${PW}`,
+      '-v',
+      `export_worker_pw=${PW}`,
+      '-v',
+      `deletion_worker_pw=${PW}`,
       '-f',
       join(__dirname, '..', '..', 'db', 'roles.sql'),
     ],
-    { stdio: ['ignore', 'ignore', 'inherit'] },
+    {
+      stdio: ['ignore', 'ignore', 'inherit'],
+      env: { ...process.env, PGOPTIONS: '-c client_min_messages=warning' },
+    },
   );
   const name = `mf_test_${randomBytes(6).toString('hex')}`;
   const root = new Client({ connectionString: ADMIN_URL });
@@ -69,6 +78,8 @@ export async function createTestDb(): Promise<TestDb> {
     migratorUrl,
     userUrl: url('mf_api_user', name),
     authUrl: url('mf_api_auth', name),
+    exportWorkerUrl: url('mf_worker_export', name),
+    deletionWorkerUrl: url('mf_worker_deletion', name),
     async drop() {
       await admin.end();
       const c = new Client({ connectionString: ADMIN_URL });

@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { randomUUID } from 'node:crypto';
+import { OwnerInactiveError } from '../db/database';
 
 /** Error codes from doc 27 Errors; messages never echo input. */
 export class ApiError extends Error {
@@ -87,6 +88,8 @@ export class ErrorFilter implements ExceptionFilter {
     let err: ApiError;
     if (exception instanceof ApiError) {
       err = exception;
+    } else if (exception instanceof OwnerInactiveError) {
+      err = Errors.unauthenticated();
     } else if (exception instanceof HttpException) {
       const status = exception.getStatus();
       err =

@@ -13,6 +13,9 @@ forward-only SQL migrations.
 - `db/roles.sql` development/CI role provisioning (production roles come from the secret manager).
 - `src/auth` doc 27 endpoints. All auth data access goes through `SECURITY DEFINER`
   functions owned by the non-login role `mf_fn_auth` (doc 51).
+- `src/export`, `src/account`, `src/worker` export, account deletion and the
+  background workers (export, purge, artifact cleanup), through functions owned
+  by `mf_fn_export` / `mf_fn_deletion`.
 - `src/db/database.ts` two pools, two credentials: `mf_api_auth` (auth functions only)
   and `mf_api_user` (row-level security with a transaction-local owner).
 
@@ -30,4 +33,10 @@ Running the server needs `DATABASE_URL_AUTH`, `DATABASE_URL_USER`, three
 `MF_TERMS_VERSION` and `MAIL_TRANSPORT`. Only `outbox` exists (development and
 tests); production refuses to start until an e-mail provider is chosen.
 
-Status and open decisions: `docs/s4-01-auth.md`.
+Workers: `npm run worker` with `DATABASE_URL_EXPORT_WORKER`,
+`DATABASE_URL_DELETION_WORKER`, the same keys and `ARTIFACT_DIR`. Only a
+filesystem artifact store exists; production refuses it until an object
+storage provider is chosen.
+
+Status and open decisions: `docs/s4-01-auth.md`, `docs/s4-02-sync.md`,
+`docs/s4-03-export-deletion.md`.
