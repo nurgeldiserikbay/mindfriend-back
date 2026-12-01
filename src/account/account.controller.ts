@@ -14,7 +14,8 @@ import { AuthPolicy, LifecyclePolicy } from '../config';
 import { verifyAccess } from '../crypto/access-token';
 import { Keys } from '../crypto/keys';
 import { Database } from '../db/database';
-import { DATABASE, KEYS } from '../tokens';
+import { DeletionLedger } from '../recovery/ledger';
+import { DATABASE, DELETION_LEDGER, KEYS } from '../tokens';
 
 /**
  * DELETE /v1/me (doc 50, 51). One transaction marks the account deleting,
@@ -28,6 +29,7 @@ export class AccountController {
   constructor(
     @Inject(DATABASE) private readonly db: Database,
     @Inject(KEYS) private readonly keys: Keys,
+    @Inject(DELETION_LEDGER) private readonly ledger: DeletionLedger,
   ) {}
 
   @Delete()
@@ -62,6 +64,23 @@ export class AccountController {
       throw Errors.recentAuthRequired();
     if (row.status !== 'ok' && row.status !== 'replay')
       throw Errors.unauthenticated();
+    // Never acknowledge before the independent ledger has it (doc 53). A
+    // failure here is retryable: the same key replays and appends again.
+    try {
+      const now = new Date();
+      const entry = await this.ledger.append({
+        ownerId: claims.sub,
+        requestedAt: now.toISOString(),
+        retainUntil: new Date(
+          now.getTime() + LifecyclePolicy.ledgerRetainMs,
+        ).toISOString(),
+      });
+      await this.db.auth.query('SELECT public.recovery_mark_ledger($1)', [
+        entry.seq,
+      ]);
+    } catch {
+      throw Errors.unavailable();
+    }
     return { data: { id: row.job_id, status: row.job_status } };
   }
 }
