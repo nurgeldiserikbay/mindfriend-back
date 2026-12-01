@@ -34,6 +34,15 @@ export const Errors = {
     ),
   consentRequired: () =>
     new ApiError(403, 'consent_required', 'Cloud sync consent is required'),
+  snapshotReset: () =>
+    new ApiError(
+      409,
+      'snapshot_reset_required',
+      'Snapshot expired or no longer valid; start again',
+    ),
+  snapshotTooLarge: () =>
+    new ApiError(422, 'snapshot_too_large', 'Snapshot exceeds the size limit'),
+  conflict: (code: string, message: string) => new ApiError(409, code, message),
   notFound: () => new ApiError(404, 'not_found', 'Not found'),
   idempotencyMismatch: () =>
     new ApiError(

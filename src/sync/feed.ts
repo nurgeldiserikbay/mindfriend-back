@@ -34,6 +34,7 @@ export interface ConsentState {
   sync: boolean;
   diarySync: boolean;
   syncRevision: number;
+  diaryRevision: number;
 }
 
 /** Latest decision per purpose; absent means denied (doc 27 AUTH-23). */
@@ -59,6 +60,7 @@ export async function consentState(
     diarySync:
       (sync?.granted ?? false) && (by.get('diary_sync')?.granted ?? false),
     syncRevision: sync?.revision ?? 0,
+    diaryRevision: by.get('diary_sync')?.revision ?? 0,
   };
 }
 

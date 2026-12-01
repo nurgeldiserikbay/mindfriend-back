@@ -14,6 +14,7 @@ import {
   feedBounds,
   lockFeed,
 } from './feed';
+import { materialize } from './entities';
 import {
   ConsentRequest,
   PendingKinds,
@@ -27,13 +28,6 @@ export interface SyncResult {
   operationId: string;
   status: SyncStatus;
   revision: number | null;
-}
-export interface RemoteChange {
-  entityId: string;
-  kind: string;
-  revision: number;
-  tombstone: boolean;
-  payload: Record<string, unknown> | null;
 }
 
 const PAGE = 100;
@@ -376,149 +370,8 @@ export class SyncService {
       const hasMore = rows.length > PAGE;
       const page = rows.slice(0, PAGE);
       const next = page.length ? page[page.length - 1]!.cursor : position;
-      const changes = await this.materialize(
-        c,
-        ownerId,
-        page,
-        consent.diarySync,
-      );
+      const changes = await materialize(c, ownerId, page, consent.diarySync);
       return { cursor: this.cursors.encode(ownerId, next), hasMore, changes };
     });
-  }
-
-  async materialize(
-    c: PoolClient,
-    ownerId: string,
-    rows: {
-      entity_type: string;
-      entity_id: string;
-      revision: number;
-      tombstone: boolean;
-    }[],
-    diary: boolean,
-  ): Promise<RemoteChange[]> {
-    // Latest feed row per entity wins inside a page.
-    const latest = new Map<string, (typeof rows)[number]>();
-    for (const r of rows) {
-      if (r.entity_type === 'journalEntry' && !diary) continue;
-      const k = `${r.entity_type}:${r.entity_id}`;
-      latest.delete(k);
-      latest.set(k, r);
-    }
-    const out: RemoteChange[] = [];
-    for (const r of latest.values()) {
-      if (r.tombstone) {
-        out.push({
-          entityId: r.entity_id,
-          kind: r.entity_type,
-          revision: r.revision,
-          tombstone: true,
-          payload: null,
-        });
-        continue;
-      }
-      const cur = await this.current(c, ownerId, r.entity_type, r.entity_id);
-      if (!cur) continue;
-      out.push({
-        entityId: r.entity_id,
-        kind: r.entity_type,
-        revision: cur.revision,
-        tombstone: false,
-        payload: cur.payload,
-      });
-    }
-    return out;
-  }
-
-  private async current(
-    c: PoolClient,
-    ownerId: string,
-    kind: string,
-    id: string,
-  ): Promise<{ revision: number; payload: Record<string, unknown> } | null> {
-    const one = async (sql: string) =>
-      (await c.query(sql, [ownerId, id])).rows[0];
-    switch (kind) {
-      case 'observation': {
-        const r = await one(
-          'SELECT * FROM public.observation WHERE owner_id = $1 AND id = $2',
-        );
-        return (
-          r && {
-            revision: r.revision,
-            payload: {
-              metric: r.metric,
-              date: r.local_date,
-              source: r.source,
-              coverageState: r.coverage,
-              value: r.value,
-              scopeHash: r.scope_hash,
-              timezone: r.timezone,
-            },
-          }
-        );
-      }
-      case 'checkIn': {
-        const r = await one(
-          'SELECT * FROM public.check_in WHERE owner_id = $1 AND id = $2',
-        );
-        return (
-          r && {
-            revision: r.revision,
-            payload: {
-              date: r.local_date,
-              measure: r.measure,
-              value: r.value,
-              timezone: r.timezone,
-            },
-          }
-        );
-      }
-      case 'goal': {
-        const r = await one(
-          'SELECT * FROM public.goal WHERE owner_id = $1 AND id = $2',
-        );
-        return (
-          r && {
-            revision: r.revision,
-            payload: { metric: r.metric, target: r.target },
-          }
-        );
-      }
-      case 'journalEntry': {
-        const r = await one(
-          'SELECT * FROM public.journal_entry WHERE owner_id = $1 AND id = $2',
-        );
-        return (
-          r && {
-            revision: r.revision,
-            payload: {
-              ciphertext: (r.ciphertext as Buffer).toString('base64'),
-              keyVersion: r.key_version,
-            },
-          }
-        );
-      }
-      case 'consent': {
-        const r = (
-          await c.query(
-            'SELECT * FROM public.consent WHERE owner_id = $1 AND id = $2',
-            [ownerId, id],
-          )
-        ).rows[0];
-        return (
-          r && {
-            revision: r.revision,
-            payload: {
-              purpose: r.purpose,
-              version: r.policy_version,
-              decision: r.granted ? 'grant' : 'revoke',
-            },
-          }
-        );
-      }
-      default:
-        return null;
-    }
   }
 }
