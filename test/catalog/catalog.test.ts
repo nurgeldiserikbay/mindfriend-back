@@ -1,0 +1,219 @@
+import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { Pool } from 'pg';
+import { importRelease } from '../../src/catalog/import';
+import {
+  CatalogDocument,
+  ReleaseError,
+  verifyRelease,
+} from '../../src/catalog/release';
+import { canonicalJson } from '../../src/common/canonical';
+import { createTestApp, TestApp } from '../support/harness';
+
+const kp = generateKeyPairSync('ed25519');
+const other = generateKeyPairSync('ed25519');
+const spki = (k: typeof kp) =>
+  k.publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+const KEYS = { 'k-1': spki(kp) };
+
+const H = (c: string) => c.repeat(64);
+const day = 86400_000;
+
+function doc(
+  sequence: number,
+  over: Partial<CatalogDocument> = {},
+): CatalogDocument {
+  const now = Date.now();
+  return {
+    format: 'mindfriend.catalog/1',
+    sequence,
+    issuedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + 30 * day).toISOString(),
+    keyId: 'k-1',
+    packages: [
+      {
+        programId: 'P01',
+        locale: 'ru',
+        version: 1,
+        draftId: randomUUID(),
+        contentHash: H('a'),
+        manifestHash: H('b'),
+        title: 'Синтетическая программа',
+        cardIds: ['C01', 'C02'],
+        publishedAt: new Date(now).toISOString(),
+        approvalExpiresAt: new Date(now + 180 * day).toISOString(),
+      },
+    ],
+    revocations: [],
+    ...over,
+  };
+}
+
+function signed(d: CatalogDocument, key = kp, keyId = 'k-1') {
+  const body = canonicalJson(d);
+  return {
+    body,
+    keyId,
+    signature: sign(null, Buffer.from(body), key.privateKey).toString(
+      'base64url',
+    ),
+  };
+}
+
+let t: TestApp;
+let pool: Pool;
+beforeAll(async () => {
+  t = await createTestApp();
+  pool = new Pool({ connectionString: t.db.catalogImportUrl, max: 2 });
+});
+afterAll(async () => {
+  await pool.end();
+  await t.close();
+});
+
+describe('release verification (SEC07)', () => {
+  test('accepts a correctly signed canonical release', () => {
+    expect(verifyRelease(KEYS, signed(doc(1))).sequence).toBe(1);
+  });
+
+  test.each([
+    ['unknown key', () => signed(doc(1), kp, 'k-9'), 'unknown_key'],
+    ['wrong key', () => signed(doc(1), other), 'bad_signature'],
+    [
+      'tampered body',
+      () => ({
+        ...signed(doc(1)),
+        body: signed(doc(1)).body.replace('P01', 'P09'),
+      }),
+      'bad_signature',
+    ],
+    [
+      'non-canonical body',
+      () => {
+        const body = JSON.stringify(doc(1));
+        return {
+          body,
+          keyId: 'k-1',
+          signature: sign(null, Buffer.from(body), kp.privateKey).toString(
+            'base64url',
+          ),
+        };
+      },
+      'not_canonical',
+    ],
+    ['key id mismatch', () => signed(doc(1, { keyId: 'k-2' })), 'key_mismatch'],
+    [
+      'unknown field',
+      () => signed({ ...doc(1), extra: 1 } as never),
+      'malformed_body',
+    ],
+  ])('%s is refused', (_name, make, code) => {
+    expect(() => verifyRelease(KEYS, make())).toThrow(new ReleaseError(code));
+  });
+});
+
+describe('import and distribution', () => {
+  test('imports with the content publisher login and serves the exact bytes', async () => {
+    const rel = signed(doc(1));
+    expect(await importRelease(pool, KEYS, rel)).toEqual({
+      sequence: 1,
+      approved: 1,
+      revoked: 0,
+    });
+    const r = await t.http().get('/v1/catalog');
+    expect(r.status).toBe(200);
+    expect(r.body.data).toEqual(rel);
+    expect(r.headers.etag).toBe('"catalog-1"');
+    expect(
+      (await t.http().get('/v1/catalog').set('If-None-Match', '"catalog-1"'))
+        .status,
+    ).toBe(304);
+    const programs = await t.http().get('/v1/programs?locale=ru');
+    expect(programs.body.data).toEqual([
+      {
+        id: 'P01',
+        version: '1',
+        locale: 'ru',
+        title: 'Синтетическая программа',
+      },
+    ]);
+    expect((await t.http().get('/v1/programs?locale=de')).status).toBe(422);
+  });
+
+  test('rollback protection: same or lower sequence is refused', async () => {
+    await expect(importRelease(pool, KEYS, signed(doc(1)))).rejects.toThrow(
+      'stale_sequence',
+    );
+  });
+
+  test('expired release is refused', async () => {
+    const d = doc(5, {
+      issuedAt: new Date(Date.now() - 40 * day).toISOString(),
+      expiresAt: new Date(Date.now() - day).toISOString(),
+    });
+    await expect(importRelease(pool, KEYS, signed(d))).rejects.toThrow(
+      'expired_release',
+    );
+  });
+
+  test('ADM12 revocation marks the version revoked; it never returns', async () => {
+    const d = doc(2, {
+      packages: [],
+      revocations: [
+        {
+          programId: 'P01',
+          locale: 'ru',
+          version: 1,
+          contentHash: H('a'),
+          revokedAt: new Date().toISOString(),
+        },
+      ],
+    });
+    await importRelease(pool, KEYS, signed(d));
+    const v = await t.db.admin.query(
+      "SELECT status FROM program_version WHERE program_id = 'P01'",
+    );
+    expect(v.rows[0].status).toBe('revoked');
+    expect((await t.http().get('/v1/programs?locale=ru')).body.data).toEqual(
+      [],
+    );
+    // A later release listing the revoked version again is refused as a whole.
+    await expect(importRelease(pool, KEYS, signed(doc(3)))).rejects.toThrow(
+      'conflicting_package',
+    );
+    const still = await t.db.admin.query(
+      "SELECT status FROM program_version WHERE program_id = 'P01'",
+    );
+    expect(still.rows[0].status).toBe('revoked');
+  });
+
+  test('a package dropped from the catalog is retired, not revoked', async () => {
+    const d4 = doc(4);
+    d4.packages[0]!.programId = 'P02';
+    await importRelease(pool, KEYS, signed(d4));
+    await importRelease(pool, KEYS, signed(doc(6, { packages: [] })));
+    const v = await t.db.admin.query(
+      "SELECT status FROM program_version WHERE program_id = 'P02'",
+    );
+    expect(v.rows[0].status).toBe('retired');
+  });
+
+  test('the importer login can only touch catalog tables; the API login cannot import', async () => {
+    await expect(pool.query('SELECT * FROM public.account')).rejects.toThrow(
+      /permission denied/,
+    );
+    await expect(
+      pool.query('DELETE FROM public.catalog_release'),
+    ).rejects.toThrow(/permission denied/);
+    const user = new Pool({ connectionString: t.db.userUrl, max: 1 });
+    try {
+      await expect(
+        user.query(
+          "INSERT INTO public.catalog_release VALUES (99, '{}', $1, 'x', now(), now() + interval '1 day')",
+          ['A'.repeat(86)],
+        ),
+      ).rejects.toThrow(/permission denied/);
+    } finally {
+      await user.end();
+    }
+  });
+});

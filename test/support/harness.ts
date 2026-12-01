@@ -34,6 +34,7 @@ export interface TestDb {
   authUrl: string;
   exportWorkerUrl: string;
   deletionWorkerUrl: string;
+  catalogImportUrl: string;
   drop(): Promise<void>;
 }
 
@@ -53,6 +54,8 @@ export async function createTestDb(): Promise<TestDb> {
       `export_worker_pw=${PW}`,
       '-v',
       `deletion_worker_pw=${PW}`,
+      '-v',
+      `catalog_import_pw=${PW}`,
       '-f',
       join(__dirname, '..', '..', 'db', 'roles.sql'),
     ],
@@ -80,6 +83,7 @@ export async function createTestDb(): Promise<TestDb> {
     authUrl: url('mf_api_auth', name),
     exportWorkerUrl: url('mf_worker_export', name),
     deletionWorkerUrl: url('mf_worker_deletion', name),
+    catalogImportUrl: url('mf_catalog_import', name),
     async drop() {
       await admin.end();
       const c = new Client({ connectionString: ADMIN_URL });

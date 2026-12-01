@@ -17,7 +17,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "jest --runInBand",
     "worker": "node dist/worker/main.js",
-    "restore-gate": "node dist/recovery/cli.js"
+    "restore-gate": "node dist/recovery/cli.js",
+    "import-catalog": "node dist/catalog/cli.js"
   },
   "dependencies": {
     "@nestjs/common": "^11.2.12",
