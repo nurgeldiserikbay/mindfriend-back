@@ -1,0 +1,524 @@
+import { Inject, Injectable } from '@nestjs/common';
+import type { PoolClient } from 'pg';
+import { canonicalJson, uuidFromDigest } from '../common/canonical';
+import { Errors } from '../common/errors';
+import { parse } from '../common/validation';
+import { Keys } from '../crypto/keys';
+import { Database } from '../db/database';
+import type { SessionContext } from '../auth/auth.service';
+import { DATABASE, KEYS } from '../tokens';
+import {
+  appendChange,
+  consentState,
+  CursorCodec,
+  feedBounds,
+  lockFeed,
+} from './feed';
+import {
+  ConsentRequest,
+  PendingKinds,
+  SupportedChange,
+  SyncRequest,
+} from './schemas';
+
+export type SyncStatus =
+  'applied' | 'duplicate' | 'conflict' | 'consent_revoked' | 'invalid';
+export interface SyncResult {
+  operationId: string;
+  status: SyncStatus;
+  revision: number | null;
+}
+export interface RemoteChange {
+  entityId: string;
+  kind: string;
+  revision: number;
+  tombstone: boolean;
+  payload: Record<string, unknown> | null;
+}
+
+const PAGE = 100;
+
+/** Feed entity type ↔ table and wire payload. */
+const TABLES = {
+  observation: 'observation',
+  checkIn: 'check_in',
+  goal: 'goal',
+  journalEntry: 'journal_entry',
+} as const;
+
+@Injectable()
+export class SyncService {
+  private readonly cursors: CursorCodec;
+
+  constructor(
+    @Inject(DATABASE) private readonly db: Database,
+    @Inject(KEYS) private readonly keys: Keys,
+  ) {
+    this.cursors = new CursorCodec(keys);
+  }
+
+  /** Dedicated consent route; consent changes take priority (doc 46). */
+  async consent(s: SessionContext, body: unknown, key: string) {
+    const req = parse(ConsentRequest, body);
+    const operationId = uuidFromDigest(
+      this.keys.digest('operation', 'consent', s.ownerId, key),
+    );
+    const hash = this.keys
+      .digest('payload', canonicalJson(req))
+      .toString('hex');
+    return this.db.asOwner(s.ownerId, async (c) => {
+      await lockFeed(c, s.ownerId);
+      const prior = await c.query<{ payload_hash: string; result_ref: string }>(
+        'SELECT payload_hash, result_ref FROM public.idempotency WHERE owner_id = $1 AND operation_id = $2',
+        [s.ownerId, operationId],
+      );
+      if (prior.rows[0]) {
+        if (prior.rows[0].payload_hash !== hash)
+          throw Errors.idempotencyMismatch();
+        return JSON.parse(prior.rows[0].result_ref) as {
+          id: string;
+          revision: number;
+        };
+      }
+      const rev = await c.query<{ next: number }>(
+        `SELECT coalesce(max(revision), 0) + 1 AS next FROM public.consent
+         WHERE owner_id = $1 AND purpose = $2`,
+        [s.ownerId, req.purpose],
+      );
+      const revision = rev.rows[0]!.next;
+      const row = await c.query<{ id: string }>(
+        `INSERT INTO public.consent(owner_id, purpose, revision, granted, policy_version, recorded_at)
+         VALUES ($1, $2, $3, $4, $5, now()) RETURNING id`,
+        [
+          s.ownerId,
+          req.purpose,
+          revision,
+          req.decision === 'grant',
+          req.version,
+        ],
+      );
+      const ack = { id: row.rows[0]!.id, revision };
+      await appendChange(c, s.ownerId, 'consent', ack.id, revision);
+      await c.query(
+        'INSERT INTO public.idempotency(owner_id, operation_id, payload_hash, result_ref) VALUES ($1, $2, $3, $4)',
+        [s.ownerId, operationId, hash, JSON.stringify(ack)],
+      );
+      return ack;
+    });
+  }
+
+  async sync(s: SessionContext, body: unknown) {
+    const req = parse(SyncRequest, body);
+    if (req.deviceId !== s.deviceId) {
+      throw Errors.invalid([{ path: 'deviceId', code: 'device_mismatch' }]);
+    }
+    const ops = new Set<string>();
+    for (const ch of req.changes) {
+      if (ops.has(ch.operationId)) {
+        throw Errors.invalid([
+          { path: 'changes', code: 'duplicate_operation' },
+        ]);
+      }
+      ops.add(ch.operationId);
+    }
+    const pre = await this.db.asOwner(s.ownerId, async (c) => ({
+      consent: await consentState(c, s.ownerId),
+      bounds: await feedBounds(c, s.ownerId),
+    }));
+    if (!pre.consent.sync) throw Errors.consentRequired();
+
+    let position: number;
+    if (req.cursor === null) {
+      position = 0;
+    } else {
+      const decoded = this.cursors.decode(s.ownerId, req.cursor);
+      if (decoded === null)
+        throw Errors.invalid([{ path: 'cursor', code: 'invalid_cursor' }]);
+      position = decoded;
+    }
+    // Reset applies no submitted mutation (SYNC-46).
+    if (
+      position < pre.bounds.floor ||
+      position > pre.bounds.high ||
+      (req.cursor === null && pre.bounds.floor > 0)
+    ) {
+      return {
+        cursor: this.cursors.encode(s.ownerId, pre.bounds.high),
+        hasMore: false,
+        resetRequired: true,
+        results: [],
+        changes: [],
+      };
+    }
+
+    const results: SyncResult[] = [];
+    const blocked = new Set<string>();
+    for (const raw of req.changes) {
+      const r = await this.applyOne(s.ownerId, raw, blocked);
+      if (
+        r.status === 'conflict' ||
+        r.status === 'invalid' ||
+        r.status === 'consent_revoked'
+      ) {
+        blocked.add(raw.entityId);
+      }
+      results.push(r);
+    }
+    const page = await this.pull(s.ownerId, position);
+    return { ...page, resetRequired: false, results };
+  }
+
+  private async applyOne(
+    ownerId: string,
+    raw: { operationId: string; entityId: string; kind: string },
+    blocked: Set<string>,
+  ): Promise<SyncResult> {
+    const result = (
+      status: SyncStatus,
+      revision: number | null = null,
+    ): SyncResult => ({
+      operationId: raw.operationId,
+      status,
+      revision,
+    });
+    // Dependent operations stop after a failure on the same entity (SYNC-04).
+    if (blocked.has(raw.entityId)) return result('conflict');
+    if ((PendingKinds as readonly string[]).includes(raw.kind))
+      return result('invalid');
+    const parsed = SupportedChange.safeParse(raw);
+    if (!parsed.success) return result('invalid');
+    const change = parsed.data;
+    const hash = this.keys
+      .digest('payload', canonicalJson(change))
+      .toString('hex');
+
+    return this.db.asOwner(ownerId, async (c) => {
+      await lockFeed(c, ownerId);
+      // Consent is rechecked under the feed lock (SYNC-49).
+      const consent = await consentState(c, ownerId);
+      if (!consent.sync) return result('consent_revoked');
+      if (change.kind === 'journalEntry' && !consent.diarySync)
+        return result('consent_revoked');
+
+      const prior = await c.query<{ payload_hash: string; result_ref: string }>(
+        'SELECT payload_hash, result_ref FROM public.idempotency WHERE owner_id = $1 AND operation_id = $2',
+        [ownerId, change.operationId],
+      );
+      if (prior.rows[0]) {
+        if (prior.rows[0].payload_hash !== hash) return result('invalid');
+        return result('duplicate', Number(prior.rows[0].result_ref));
+      }
+      if (!(await this.valid(c, change))) return result('invalid');
+
+      const table = TABLES[change.kind];
+      const current = await c.query<{ revision: number }>(
+        `SELECT revision FROM public.${table} WHERE owner_id = $1 AND id = $2 FOR UPDATE`,
+        [ownerId, change.entityId],
+      );
+      const now = current.rows[0]?.revision;
+      if (
+        now === undefined
+          ? change.baseRevision !== 0
+          : change.baseRevision !== now
+      ) {
+        return result('conflict', now ?? null);
+      }
+      const revision = (now ?? 0) + 1;
+      await this.write(c, ownerId, change, revision, now === undefined);
+      await appendChange(c, ownerId, change.kind, change.entityId, revision);
+      await c.query(
+        'INSERT INTO public.idempotency(owner_id, operation_id, payload_hash, result_ref) VALUES ($1, $2, $3, $4)',
+        [ownerId, change.operationId, hash, String(revision)],
+      );
+      return result('applied', revision);
+    });
+  }
+
+  /** Server-side checks the schema cannot express (zone, day length). */
+  private async valid(
+    c: PoolClient,
+    change: SupportedChange,
+  ): Promise<boolean> {
+    if (change.kind !== 'observation' && change.kind !== 'checkIn') {
+      if (change.kind === 'journalEntry') {
+        const bytes = Buffer.from(change.payload.ciphertext, 'base64');
+        return (
+          bytes.length > 0 &&
+          bytes.toString('base64') === change.payload.ciphertext
+        );
+      }
+      return true;
+    }
+    const p = change.payload;
+    const zone = await c.query(
+      'SELECT 1 FROM pg_catalog.pg_timezone_names WHERE name = $1',
+      [p.timezone],
+    );
+    if (zone.rowCount !== 1) return false;
+    // Actual local day length (23, 24 or 25 hours).
+    const r = await c.query<{ minutes: number }>(
+      `SELECT extract(epoch FROM (($2::date + 1)::timestamp AT TIME ZONE $1)
+         - ($2::date::timestamp AT TIME ZONE $1)) / 60 AS minutes`,
+      [p.timezone, p.date],
+    );
+    const row = r.rows[0]!;
+    if (
+      change.kind === 'observation' &&
+      change.payload.metric === 'screen_minutes' &&
+      change.payload.value !== null
+    ) {
+      return change.payload.value <= Number(row.minutes);
+    }
+    return true;
+  }
+
+  private async write(
+    c: PoolClient,
+    ownerId: string,
+    change: SupportedChange,
+    revision: number,
+    insert: boolean,
+  ): Promise<void> {
+    const id = change.entityId;
+    switch (change.kind) {
+      case 'observation': {
+        const p = change.payload;
+        const v = [
+          ownerId,
+          id,
+          p.metric,
+          p.source,
+          p.date,
+          p.coverageState,
+          p.value,
+          p.scopeHash,
+          revision,
+          p.timezone,
+        ];
+        await c.query(
+          insert
+            ? `INSERT INTO public.observation(owner_id, id, metric, source, local_date, coverage, value, scope_hash, revision, timezone)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
+            : `UPDATE public.observation SET metric = $3, source = $4, local_date = $5, coverage = $6,
+               value = $7, scope_hash = $8, revision = $9, timezone = $10 WHERE owner_id = $1 AND id = $2`,
+          v,
+        );
+        return;
+      }
+      case 'checkIn': {
+        const p = change.payload;
+        const v = [
+          ownerId,
+          id,
+          p.measure,
+          p.value,
+          p.date,
+          revision,
+          p.timezone,
+        ];
+        await c.query(
+          insert
+            ? `INSERT INTO public.check_in(owner_id, id, measure, value, local_date, revision, timezone)
+               VALUES ($1, $2, $3, $4, $5, $6, $7)`
+            : `UPDATE public.check_in SET measure = $3, value = $4, local_date = $5, revision = $6,
+               timezone = $7 WHERE owner_id = $1 AND id = $2`,
+          v,
+        );
+        return;
+      }
+      case 'goal': {
+        const p = change.payload;
+        await c.query(
+          insert
+            ? 'INSERT INTO public.goal(owner_id, id, metric, target, revision) VALUES ($1, $2, $3, $4, $5)'
+            : 'UPDATE public.goal SET metric = $3, target = $4, revision = $5 WHERE owner_id = $1 AND id = $2',
+          [ownerId, id, p.metric, p.target, revision],
+        );
+        return;
+      }
+      case 'journalEntry': {
+        // Ciphertext only; the server never sees journal plaintext.
+        const p = change.payload;
+        await c.query(
+          insert
+            ? 'INSERT INTO public.journal_entry(owner_id, id, ciphertext, key_version, revision) VALUES ($1, $2, $3, $4, $5)'
+            : 'UPDATE public.journal_entry SET ciphertext = $3, key_version = $4, revision = $5 WHERE owner_id = $1 AND id = $2',
+          [
+            ownerId,
+            id,
+            Buffer.from(p.ciphertext, 'base64'),
+            p.keyVersion,
+            revision,
+          ],
+        );
+        return;
+      }
+    }
+  }
+
+  /** One page of the owner feed after [position], current payloads. */
+  private async pull(ownerId: string, position: number) {
+    return this.db.asOwner(ownerId, async (c) => {
+      const consent = await consentState(c, ownerId);
+      const rows = (
+        await c.query<{
+          cursor: number;
+          entity_type: string;
+          entity_id: string;
+          revision: number;
+          tombstone: boolean;
+        }>(
+          `SELECT cursor, entity_type, entity_id, revision, tombstone FROM public.sync_change
+           WHERE owner_id = $1 AND cursor > $2 ORDER BY cursor LIMIT $3`,
+          [ownerId, position, PAGE + 1],
+        )
+      ).rows;
+      const hasMore = rows.length > PAGE;
+      const page = rows.slice(0, PAGE);
+      const next = page.length ? page[page.length - 1]!.cursor : position;
+      const changes = await this.materialize(
+        c,
+        ownerId,
+        page,
+        consent.diarySync,
+      );
+      return { cursor: this.cursors.encode(ownerId, next), hasMore, changes };
+    });
+  }
+
+  async materialize(
+    c: PoolClient,
+    ownerId: string,
+    rows: {
+      entity_type: string;
+      entity_id: string;
+      revision: number;
+      tombstone: boolean;
+    }[],
+    diary: boolean,
+  ): Promise<RemoteChange[]> {
+    // Latest feed row per entity wins inside a page.
+    const latest = new Map<string, (typeof rows)[number]>();
+    for (const r of rows) {
+      if (r.entity_type === 'journalEntry' && !diary) continue;
+      const k = `${r.entity_type}:${r.entity_id}`;
+      latest.delete(k);
+      latest.set(k, r);
+    }
+    const out: RemoteChange[] = [];
+    for (const r of latest.values()) {
+      if (r.tombstone) {
+        out.push({
+          entityId: r.entity_id,
+          kind: r.entity_type,
+          revision: r.revision,
+          tombstone: true,
+          payload: null,
+        });
+        continue;
+      }
+      const cur = await this.current(c, ownerId, r.entity_type, r.entity_id);
+      if (!cur) continue;
+      out.push({
+        entityId: r.entity_id,
+        kind: r.entity_type,
+        revision: cur.revision,
+        tombstone: false,
+        payload: cur.payload,
+      });
+    }
+    return out;
+  }
+
+  private async current(
+    c: PoolClient,
+    ownerId: string,
+    kind: string,
+    id: string,
+  ): Promise<{ revision: number; payload: Record<string, unknown> } | null> {
+    const one = async (sql: string) =>
+      (await c.query(sql, [ownerId, id])).rows[0];
+    switch (kind) {
+      case 'observation': {
+        const r = await one(
+          'SELECT * FROM public.observation WHERE owner_id = $1 AND id = $2',
+        );
+        return (
+          r && {
+            revision: r.revision,
+            payload: {
+              metric: r.metric,
+              date: r.local_date,
+              source: r.source,
+              coverageState: r.coverage,
+              value: r.value,
+              scopeHash: r.scope_hash,
+              timezone: r.timezone,
+            },
+          }
+        );
+      }
+      case 'checkIn': {
+        const r = await one(
+          'SELECT * FROM public.check_in WHERE owner_id = $1 AND id = $2',
+        );
+        return (
+          r && {
+            revision: r.revision,
+            payload: {
+              date: r.local_date,
+              measure: r.measure,
+              value: r.value,
+              timezone: r.timezone,
+            },
+          }
+        );
+      }
+      case 'goal': {
+        const r = await one(
+          'SELECT * FROM public.goal WHERE owner_id = $1 AND id = $2',
+        );
+        return (
+          r && {
+            revision: r.revision,
+            payload: { metric: r.metric, target: r.target },
+          }
+        );
+      }
+      case 'journalEntry': {
+        const r = await one(
+          'SELECT * FROM public.journal_entry WHERE owner_id = $1 AND id = $2',
+        );
+        return (
+          r && {
+            revision: r.revision,
+            payload: {
+              ciphertext: (r.ciphertext as Buffer).toString('base64'),
+              keyVersion: r.key_version,
+            },
+          }
+        );
+      }
+      case 'consent': {
+        const r = (
+          await c.query(
+            'SELECT * FROM public.consent WHERE owner_id = $1 AND id = $2',
+            [ownerId, id],
+          )
+        ).rows[0];
+        return (
+          r && {
+            revision: r.revision,
+            payload: {
+              purpose: r.purpose,
+              version: r.policy_version,
+              decision: r.granted ? 'grant' : 'revoke',
+            },
+          }
+        );
+      }
+      default:
+        return null;
+    }
+  }
+}

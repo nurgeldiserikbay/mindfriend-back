@@ -32,6 +32,8 @@ export const Errors = {
       'terms_changed',
       'Terms changed; review and accept again',
     ),
+  consentRequired: () =>
+    new ApiError(403, 'consent_required', 'Cloud sync consent is required'),
   notFound: () => new ApiError(404, 'not_found', 'Not found'),
   idempotencyMismatch: () =>
     new ApiError(

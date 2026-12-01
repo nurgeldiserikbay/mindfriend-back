@@ -1,12 +1,15 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import { json } from 'express';
 import { AppModule } from './app.module';
 import { loadConfig } from './config';
 
 export function configure(app: NestExpressApplication) {
   app.disable('x-powered-by');
-  // Small JSON bodies only; nothing here takes free text.
+  // Sync batches carry up to 100 changes (journal ciphertext included);
+  // every other route takes small JSON only.
+  app.use('/v1/sync', json({ limit: '2mb' }));
   app.useBodyParser('json', { limit: '16kb' });
   app.set('trust proxy', false);
   return app;
