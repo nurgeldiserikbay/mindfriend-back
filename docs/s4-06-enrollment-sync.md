@@ -41,3 +41,7 @@ Tests: `test/program/enrollment-sync.test.ts`.
 ## C69: date-only reschedule
 
 `rescheduled` needs `localDate` and `timezone`; `windowStart`/`windowEnd` are both set or both null/absent. A date-only reschedule clears the stored window (docs 46 C69, openapi 0.16.0-draft). Tests: `program.test.ts` (clear, half window refused, timed again) and SYNC-51 in `enrollment-sync.test.ts`.
+
+## ADR-29: end-to-end encrypted journal sync
+
+`GET/PUT /v1/journal-key` store the passphrase-wrapped account journal key (migration 0011 `journal_key`, needs sync + diary_sync; PUT checks expectedRevision and keyVersion current or current+1). Sync kind `journalDelete` clears the ciphertext, sets deleted_at and emits a `journalEntry` tombstone; any later write on a deleted entry is `conflict` `deleted`. `DELETE /v1/journal` tombstones every cloud entry and keeps the envelope. Account deletion removes `journal_key`. Tests: `test/sync/journal.test.ts`.

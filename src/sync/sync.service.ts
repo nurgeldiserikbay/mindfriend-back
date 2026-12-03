@@ -54,7 +54,12 @@ const TABLES = {
   checkIn: 'check_in',
   goal: 'goal',
   journalEntry: 'journal_entry',
+  journalDelete: 'journal_entry',
 } as const;
+
+/** Feed entity type for a change kind (deletion lands on the entry). */
+const FEED_KIND = (kind: SupportedChange['kind']) =>
+  kind === 'journalDelete' ? 'journalEntry' : kind;
 
 @Injectable()
 export class SyncService {
@@ -211,8 +216,9 @@ export class SyncService {
       // Consent is rechecked under the feed lock (SYNC-49).
       const consent = await consentState(c, ownerId);
       if (!consent.sync) return result('consent_revoked');
-      if (change.kind === 'journalEntry' && !consent.diarySync)
-        return result('consent_revoked');
+      const journal =
+        change.kind === 'journalEntry' || change.kind === 'journalDelete';
+      if (journal && !consent.diarySync) return result('consent_revoked');
 
       const prior = await c.query<{ payload_hash: string; result_ref: string }>(
         'SELECT payload_hash, result_ref FROM public.idempotency WHERE owner_id = $1 AND operation_id = $2',
@@ -225,21 +231,34 @@ export class SyncService {
       if (!(await this.valid(c, change))) return result('invalid');
 
       const table = TABLES[change.kind];
-      const current = await c.query<{ revision: number }>(
-        `SELECT revision FROM public.${table} WHERE owner_id = $1 AND id = $2 FOR UPDATE`,
+      const current = await c.query<{ revision: number; deleted: boolean }>(
+        `SELECT revision, ${journal ? 'deleted_at IS NOT NULL' : 'false'} AS deleted
+         FROM public.${table} WHERE owner_id = $1 AND id = $2 FOR UPDATE`,
         [ownerId, change.entityId],
       );
       const now = current.rows[0]?.revision;
+      // A tombstone dominates every later write (doc 46, SYNC-09).
+      if (current.rows[0]?.deleted)
+        return result('conflict', now ?? null, { code: 'deleted' });
+      if (change.kind === 'journalDelete' && now === undefined)
+        return result('conflict', null, { code: 'not_found' });
       if (
         now === undefined
           ? change.baseRevision !== 0
           : change.baseRevision !== now
       ) {
-        return result('conflict', now ?? null);
+        return result('conflict', now ?? null, { code: 'stale_revision' });
       }
       const revision = (now ?? 0) + 1;
       await this.write(c, ownerId, change, revision, now === undefined);
-      await appendChange(c, ownerId, change.kind, change.entityId, revision);
+      await appendChange(
+        c,
+        ownerId,
+        FEED_KIND(change.kind),
+        change.entityId,
+        revision,
+        change.kind === 'journalDelete',
+      );
       await c.query(
         'INSERT INTO public.idempotency(owner_id, operation_id, payload_hash, result_ref) VALUES ($1, $2, $3, $4)',
         [ownerId, change.operationId, hash, String(revision)],
@@ -463,6 +482,15 @@ export class SyncService {
             ? 'INSERT INTO public.goal(owner_id, id, metric, target, revision) VALUES ($1, $2, $3, $4, $5)'
             : 'UPDATE public.goal SET metric = $3, target = $4, revision = $5 WHERE owner_id = $1 AND id = $2',
           [ownerId, id, p.metric, p.target, revision],
+        );
+        return;
+      }
+      case 'journalDelete': {
+        // Explicit deletion: ciphertext cleared, row kept as tombstone.
+        await c.query(
+          `UPDATE public.journal_entry SET ciphertext = '\\x'::bytea, deleted_at = now(),
+             revision = $3 WHERE owner_id = $1 AND id = $2`,
+          [ownerId, id, revision],
         );
         return;
       }

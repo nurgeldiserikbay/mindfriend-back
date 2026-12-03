@@ -62,6 +62,9 @@ export const JournalSync = z.strictObject({
   keyVersion: z.number().int().min(1),
 });
 
+/** Explicit journal deletion (ADR-29); the feed then carries a tombstone. */
+export const JournalDelete = z.strictObject({});
+
 const op = <K extends string, P extends z.ZodType>(kind: K, payload: P) =>
   z.strictObject({
     operationId: uuid,
@@ -81,6 +84,7 @@ export const SupportedChange = z.discriminatedUnion('kind', [
   op('checkIn', CheckIn),
   op('goal', GoalSync),
   op('journalEntry', JournalSync),
+  op('journalDelete', JournalDelete),
 ]);
 
 /** Envelope check only; each change is validated on its own. */
