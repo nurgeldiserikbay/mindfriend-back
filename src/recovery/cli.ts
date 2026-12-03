@@ -1,7 +1,7 @@
 import { Pool } from 'pg';
 import { z } from 'zod';
 import { Keys } from '../crypto/keys';
-import { FileDeletionLedger } from './ledger';
+import { DeletionLedger, ledgerFromConfig } from './ledger';
 import { restoreGate } from './restore';
 
 /**
@@ -15,22 +15,23 @@ async function main() {
       MF_DIGEST_KEY: z.string().min(43),
       MF_DATA_KEY: z.string().min(43),
       MF_ACCESS_KEY: z.string().min(43),
-      LEDGER_PATH: z.string().min(1),
+      LEDGER_STORE: z.enum(['filesystem', 'postgres']).default('filesystem'),
+      LEDGER_PATH: z.string().default('ledger/deletions.jsonl'),
+      LEDGER_DATABASE_URL: z.string().optional(),
     })
     .parse(process.env);
   const keys = new Keys(env.MF_DIGEST_KEY, env.MF_DATA_KEY, env.MF_ACCESS_KEY);
   const pool = new Pool({ connectionString: env.DATABASE_URL_DELETION_WORKER });
+  const ledger: DeletionLedger = ledgerFromConfig(env, keys);
   try {
-    const report = await restoreGate(
-      pool,
-      new FileDeletionLedger(env.LEDGER_PATH, keys),
-    );
+    const report = await restoreGate(pool, ledger);
     process.stdout.write(`${JSON.stringify(report)}\n`);
   } catch (e) {
     process.stderr.write(`restore gate failed: ${(e as Error).message}\n`);
     process.exitCode = 1;
   } finally {
     await pool.end();
+    await ledger.close?.();
   }
 }
 

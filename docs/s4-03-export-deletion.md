@@ -154,9 +154,21 @@ Migration `0007_retention_recovery.sql`; docs 50 and 53.
 independent ledger (append-only, contiguous sequence, each entry HMAC'd and
 chained to the previous). A failed append answers 503; the same key retried
 appends once (idempotent per owner). The ledger sequence is mirrored into
-`recovery_state` so a backup records how far it is covered. Only a file
-ledger exists (`LEDGER_PATH`, created at deployment); production refuses it
-until an independent store is chosen.
+`recovery_state` so a backup records how far it is covered.
+
+Production store (C68, owner decision 2026-12-03): a separate Postgres
+database (`LEDGER_STORE=postgres`, `LEDGER_DATABASE_URL`), never the main
+one (config refuses the same host and database). Roles from
+`db/ledger-roles.sql`: `mf_ledger_migrator` owns the database and runs
+`npm run ledger:migrate` (`LEDGER_DATABASE_URL_MIGRATOR`,
+`ledger-migrations/`); the API and restore gate log in as
+`mf_ledger_writer`, which may only SELECT and INSERT. Triggers refuse
+UPDATE, DELETE and TRUNCATE for everyone, owner included. Appends are
+serialized with an advisory lock and verify the whole chain first; an
+unmigrated database is `ledger_missing`, never an empty ledger. The file
+ledger (`LEDGER_PATH`) is for development and tests; production refuses it.
+Pruning entries past `retain_until` would break the chain and is not built:
+it needs a checkpoint design.
 
 ## Restore gate
 
@@ -179,7 +191,8 @@ DR17.
 
 ## Still open
 
-- Independent ledger provider and atomic cutover/fencing mechanism (doc 53).
+- Atomic cutover/fencing mechanism (doc 53); ledger pruning after
+  `retain_until` (needs a chain checkpoint).
 - DR02 (purpose consent revocation replay) needs consent revocations in the
   ledger; today a restore re-revokes sessions, so the client re-syncs consent
   state before any upload.

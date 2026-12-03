@@ -28,9 +28,12 @@ const schema = z.object({
   /** No object storage provider/region is chosen yet (owner decision); dev/test use a directory. */
   ARTIFACT_STORE: z.enum(['filesystem']).default('filesystem'),
   ARTIFACT_DIR: z.string().default('artifacts'),
-  /** Independent deletion ledger; provider is an owner decision (doc 53). */
-  LEDGER_STORE: z.enum(['filesystem']).default('filesystem'),
+  /** Independent deletion ledger (doc 53). Production: a separate Postgres
+   * database (C68, owner decision 2026-12-03); filesystem is dev/test only. */
+  LEDGER_STORE: z.enum(['filesystem', 'postgres']).default('filesystem'),
   LEDGER_PATH: z.string().default('ledger/deletions.jsonl'),
+  /** Writer login of the ledger database (SELECT and INSERT only). */
+  LEDGER_DATABASE_URL: z.string().optional(),
 });
 
 export type Config = z.infer<typeof schema>;
@@ -53,8 +56,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     config.LEDGER_STORE === 'filesystem'
   ) {
     throw new Error(
-      'filesystem deletion ledger is not allowed in production; independent ledger storage is an owner decision',
+      'filesystem deletion ledger is not allowed in production; use LEDGER_STORE=postgres with a separate database',
     );
+  }
+  if (config.LEDGER_STORE === 'postgres') {
+    if (!config.LEDGER_DATABASE_URL) {
+      throw new Error(
+        'LEDGER_DATABASE_URL is required for the postgres ledger',
+      );
+    }
+    const ledger = new URL(config.LEDGER_DATABASE_URL);
+    for (const main of [config.DATABASE_URL_USER, config.DATABASE_URL_AUTH]) {
+      const m = new URL(main);
+      if (m.host === ledger.host && m.pathname === ledger.pathname) {
+        throw new Error('the deletion ledger must use a separate database');
+      }
+    }
   }
   if (!config.MAIL_TRANSPORT) {
     throw new Error(
