@@ -389,6 +389,47 @@ describe('offline task creation (C64)', () => {
     });
   });
 
+  test('SYNC-51 a date-only reschedule clears the window in the feed', async () => {
+    const s = await account();
+    const eid = await started(s);
+    const id = randomUUID();
+    await sync(s, [change('taskCreate', id, task(eid))]);
+    const op = randomUUID();
+    const ev = await sync(s, [
+      {
+        operationId: op,
+        entityId: id,
+        baseRevision: 1,
+        kind: 'taskEvent',
+        payload: {
+          type: 'rescheduled',
+          occurredAt: '2026-12-02T05:00:00.000Z',
+          expectedVersion: 1,
+          windowStart: null,
+          windowEnd: null,
+          localDate: '2026-12-04',
+          timezone: 'Asia/Almaty',
+          operationId: op,
+        },
+      },
+    ]);
+    expect(ev.body.data.results[0]).toMatchObject({
+      status: 'applied',
+      revision: 2,
+    });
+    const feed = await sync(s, []);
+    const got = feed.body.data.changes.find(
+      (c: { kind: string; entityId?: string; payload: { id: string } }) =>
+        c.kind === 'task' && c.payload.id === id,
+    );
+    expect(got.payload).toMatchObject({
+      localDate: '2026-12-04',
+      windowStart: null,
+      windowEnd: null,
+      effectiveStatus: 'planned',
+    });
+  });
+
   test('SYNC-34 a second id for the same natural key learns the winner', async () => {
     const s = await account();
     const eid = await started(s);

@@ -37,3 +37,7 @@ Stage changes come only from an accepted weekly-review proposal on the
 device; the server checks values, not origin.
 
 Tests: `test/program/enrollment-sync.test.ts`.
+
+## C69: date-only reschedule
+
+`rescheduled` needs `localDate` and `timezone`; `windowStart`/`windowEnd` are both set or both null/absent. A date-only reschedule clears the stored window (docs 46 C69, openapi 0.16.0-draft). Tests: `program.test.ts` (clear, half window refused, timed again) and SYNC-51 in `enrollment-sync.test.ts`.
