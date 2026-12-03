@@ -11,6 +11,8 @@ import { Database } from './db/database';
 import { HealthController } from './health/health.controller';
 import { SyncController } from './sync/sync.controller';
 import { SyncService } from './sync/sync.service';
+import { JournalController } from './sync/journal.controller';
+import { JournalService } from './sync/journal.service';
 import { SnapshotService } from './sync/snapshot.service';
 import { ImportController } from './importer/import.controller';
 import { ImportService } from './importer/import.service';
@@ -61,6 +63,7 @@ export class AppModule {
         AuthController,
         HealthController,
         SyncController,
+        JournalController,
         ImportController,
         ExportController,
         AccountController,
@@ -94,6 +97,7 @@ export class AppModule {
         { provide: APP_FILTER, useClass: ErrorFilter },
         AuthService,
         SyncService,
+        JournalService,
         SnapshotService,
         ImportService,
         ExportService,
