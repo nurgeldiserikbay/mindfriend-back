@@ -8,7 +8,7 @@ import { parse } from '../common/validation';
 import { Keys } from '../crypto/keys';
 import { Database } from '../db/database';
 import { DATABASE, KEYS } from '../tokens';
-import { appendChange, consentState, lockFeed } from './feed';
+import { consentState, lockFeed } from './feed';
 
 const b64 = (min: number, max: number) =>
   z
@@ -136,27 +136,23 @@ export class JournalService {
     });
   }
 
-  /** Explicit user action: every cloud entry becomes a tombstone. */
+  /**
+   * Explicit user action: the cloud copy is purged (ciphertext cleared,
+   * deleted_at set). No feed tombstones: this removes the cloud copy only,
+   * never the entries on devices. Later writes to these ids conflict with
+   * `deleted`, and devices keep their text as new entries.
+   */
   async deleteAll(
     s: SessionContext,
     key: string,
   ): Promise<{ deleted: number }> {
     return this.idempotent(s, 'journal_delete', key, {}, async (c) => {
-      const r = await c.query<{ id: string; revision: string }>(
+      const r = await c.query(
         `UPDATE public.journal_entry SET ciphertext = $2, deleted_at = now(),
            revision = revision + 1
-         WHERE owner_id = $1 AND deleted_at IS NULL RETURNING id, revision`,
+         WHERE owner_id = $1 AND deleted_at IS NULL`,
         [s.ownerId, Buffer.alloc(0)],
       );
-      for (const row of r.rows)
-        await appendChange(
-          c,
-          s.ownerId,
-          'journalEntry',
-          row.id,
-          Number(row.revision),
-          true,
-        );
       return { deleted: r.rowCount ?? 0 };
     });
   }

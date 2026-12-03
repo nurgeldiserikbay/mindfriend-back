@@ -174,12 +174,13 @@ describe('journal entries (ADR-29)', () => {
     expect(r.body.data.results[0].status).toBe('consent_revoked');
   });
 
-  test('DELETE /journal tombstones every cloud entry and keeps the envelope', async () => {
+  test('DELETE /journal purges the cloud copy without device tombstones and keeps the envelope', async () => {
     const s = await diaryAccount();
     await putKey(s, envelope(0));
     const a = randomUUID();
     const b = randomUUID();
     await sync(s, null, [entry(a, 0), entry(b, 0)]);
+    const before = await sync(s, null);
     const key = randomUUID();
     const del = await t.http().delete('/v1/journal').set(auth(s, key));
     expect(del.status).toBe(200);
@@ -187,14 +188,20 @@ describe('journal entries (ADR-29)', () => {
     expect(
       (await t.http().delete('/v1/journal').set(auth(s, key))).status,
     ).toBe(200);
-    const feed = await sync(s, null);
-    const tombs = feed.body.data.changes.filter(
-      (c: { kind: string; tombstone: boolean }) =>
-        c.kind === 'journalEntry' && c.tombstone,
+    const after = await sync(s, before.body.data.cursor);
+    expect(after.body.data.changes).toEqual([]);
+    const rows = await t.db.admin.query(
+      'SELECT octet_length(ciphertext) n, deleted_at FROM public.journal_entry WHERE owner_id = (SELECT owner_id FROM public.journal_entry WHERE id = $1)',
+      [a],
     );
-    expect(tombs.map((c: { entityId: string }) => c.entityId).sort()).toEqual(
-      [a, b].sort(),
+    expect(rows.rows.every((r) => r.n === 0 && r.deleted_at !== null)).toBe(
+      true,
     );
+    const edit = await sync(s, null, [entry(a, 2)]);
+    expect(edit.body.data.results[0]).toMatchObject({
+      status: 'conflict',
+      code: 'deleted',
+    });
     expect((await t.http().get('/v1/journal-key').set(auth(s))).status).toBe(
       200,
     );
