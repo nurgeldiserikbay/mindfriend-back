@@ -26,7 +26,7 @@ import {
   ArtifactStore,
   FilesystemArtifactStore,
 } from './storage/artifact-store';
-import { DeletionLedger, FileDeletionLedger } from './recovery/ledger';
+import { DeletionLedger, ledgerFromConfig } from './recovery/ledger';
 import {
   ARTIFACT_STORE,
   CONFIG,
@@ -84,7 +84,7 @@ export class AppModule {
         { provide: KEYS, useValue: keys },
         {
           provide: DELETION_LEDGER,
-          useValue: ledger ?? new FileDeletionLedger(config.LEDGER_PATH, keys),
+          useValue: ledger ?? ledgerFromConfig(config, keys),
         },
         {
           provide: OTP_MAILER,

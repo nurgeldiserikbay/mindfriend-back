@@ -18,7 +18,8 @@
     "test": "jest --runInBand",
     "worker": "node dist/worker/main.js",
     "restore-gate": "node dist/recovery/cli.js",
-    "import-catalog": "node dist/catalog/cli.js"
+    "import-catalog": "node dist/catalog/cli.js",
+    "ledger:migrate": "node dist/recovery/ledger-migrate-cli.js"
   },
   "dependencies": {
     "@nestjs/common": "^11.2.12",
