@@ -74,8 +74,8 @@ export async function importRelease(
       );
       if (r.rowCount !== 1) throw new ReleaseError('conflicting_package');
       for (const card of p.cardIds) {
-        // Card bodies are not in the catalog yet (gap C60): the card row pins
-        // the package hash.
+        // The card row pins the package hash; card bodies stay in the signed
+        // release, which clients verify and read themselves (C60).
         await c.query(
           `INSERT INTO public.program_card(program_id, version, locale, card_id, content_hash)
            VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,

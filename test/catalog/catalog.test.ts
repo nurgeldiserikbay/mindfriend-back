@@ -111,6 +111,53 @@ describe('release verification (SEC07)', () => {
   });
 });
 
+/** C56/C60: synthetic card body as the admin service signs it. */
+const card = (id: string, number: number, over: object = {}) => ({
+  id,
+  number,
+  stage: 'selection' as const,
+  methodId: 'M01',
+  title: `Синтетическая карточка ${id}`,
+  instruction: 'Тестовая инструкция.\nВторая строка.',
+  completionArtifact: 'Одна запись',
+  durationMin: 2,
+  durationMax: 10,
+  sourceIds: ['E01'],
+  ...over,
+});
+const withCards = (cards: unknown[]) =>
+  doc(1, {
+    packages: [{ ...doc(1).packages[0]!, cards } as never],
+  });
+
+describe('C60 card bodies in the signed package', () => {
+  test('a package with matching card bodies verifies', () => {
+    const d = verifyRelease(
+      KEYS,
+      signed(withCards([card('C01', 1), card('C02', 2)])),
+    );
+    expect(d.packages[0]!.cards).toHaveLength(2);
+  });
+
+  test.each([
+    ['ids differ from cardIds', [card('C01', 1), card('C03', 2)]],
+    ['order differs', [card('C02', 1), card('C01', 2)]],
+    ['missing body', [card('C01', 1)]],
+    ['duplicate number', [card('C01', 1), card('C02', 1)]],
+    ['markup', [card('C01', 1, { title: '<b>x</b>' }), card('C02', 2)]],
+    ['outer whitespace', [card('C01', 1, { title: ' x' }), card('C02', 2)]],
+    [
+      'bad range',
+      [card('C01', 1, { durationMin: 9, durationMax: 3 }), card('C02', 2)],
+    ],
+    ['unknown field', [card('C01', 1, { extra: 1 }), card('C02', 2)]],
+  ])('%s is refused', (_name, cards) => {
+    expect(() => verifyRelease(KEYS, signed(withCards(cards)))).toThrow(
+      new ReleaseError('malformed_body'),
+    );
+  });
+});
+
 describe('import and distribution', () => {
   test('imports with the content publisher login and serves the exact bytes', async () => {
     const rel = signed(doc(1));
