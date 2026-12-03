@@ -6,7 +6,7 @@ Sources: docs 26, 46, OpenAPI `Sync`, `SyncChange`, `SyncResponse`, `Consent`.
 
 - `POST /v1/consents` (sync, diary_sync, ai, analytics): append-only revisions, change-feed entry, exact retry by Idempotency-Key returns the same Ack, a reused key with another body is 422.
 - `POST /v1/sync`: up to 100 changes per batch, then one page of the owner feed.
-  - Kinds handled now: `observation`, `checkIn`, `goal`, `journalEntry`. `taskEvent`, `enrollmentChange` and `taskCreate` need the published catalogue and the guest import; until then each such operation is answered `invalid` and nothing is stored.
+  - Kinds handled now: `observation`, `checkIn`, `goal`, `journalEntry`. Program kinds (`enrollment`, `enrollmentChange`, `enrollmentTransition`, `taskCreate`, `taskEvent`) go through the program service; see `s4-04-program-operations.md` and `s4-06-enrollment-sync.md`.
   - Sync consent is required for the whole request (403 `consent_required`); journal needs `sync` and `diary_sync` and is hidden from the feed without them.
   - Every operation is its own transaction: owner feed lock, consent recheck under the lock, idempotency by operation id and canonical payload hash, revision check (`baseRevision` 0 creates, otherwise must equal current), write, feed append. Duplicates return the original revision; a changed payload under the same operation id is `invalid`; a later operation on an entity that already failed in the batch is `conflict`.
   - Server-side checks: IANA zone exists, screen minutes ≤ actual local day length (23/24/25 h), coverage/value and count-metric rules.
@@ -26,7 +26,7 @@ Tests (19 new): SYNC-17, 18, 19, 24, 33–37, 40; IT01–IT06, IT08, IT09, IT10,
 
 ## Still open
 
-- `taskEvent`, `enrollmentChange` and `taskCreate` sync kinds, safety-hold endpoints, direct entity routes: next, together with the catalogue publication from S5.
+- Program kinds and safety-hold endpoints: done in S4-04 and S4-06.
 - Snapshot and import tables are reached by the runtime role under FORCE RLS; doc 46 asks for scoped functions before direct grants. Review item.
 
 ## Contract gaps

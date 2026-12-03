@@ -1,5 +1,9 @@
 import type { PoolClient } from 'pg';
-import { taskView } from '../program/program.service';
+import {
+  enrollmentView,
+  taskView,
+  transitionView,
+} from '../program/program.service';
 
 export interface RemoteChange {
   entityId: string;
@@ -95,19 +99,14 @@ export async function currentEntity(
         'SELECT * FROM public.enrollment WHERE owner_id = $1 AND id = $2',
       );
       return r
-        ? {
-            revision: r.revision,
-            payload: {
-              id: r.id,
-              programId: r.program_id,
-              version: r.version,
-              state: r.state,
-              safetyHold: r.safety_hold,
-              revision: r.revision,
-              holdEpoch: r.hold_epoch,
-            },
-          }
+        ? { revision: r.revision, payload: { ...enrollmentView(r) } }
         : null;
+    }
+    case 'enrollmentTransition': {
+      const r = await one(
+        'SELECT * FROM public.enrollment_transition WHERE owner_id = $1 AND id = $2',
+      );
+      return r ? { revision: 1, payload: { ...transitionView(r) } } : null;
     }
     case 'task': {
       const r = await one(

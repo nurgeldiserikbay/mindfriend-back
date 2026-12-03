@@ -72,9 +72,9 @@ const op = <K extends string, P extends z.ZodType>(kind: K, payload: P) =>
   });
 
 /**
- * Entity kinds handled in S4-02. Enrollment and task kinds need the
- * published catalogue (S5) and arrive with import; until then they are
- * answered `invalid` per operation, never silently dropped.
+ * Generic revisioned kinds. Program kinds (enrollment, enrollmentChange,
+ * enrollmentTransition, taskCreate, taskEvent) go through the program
+ * service, shared with the direct routes.
  */
 export const SupportedChange = z.discriminatedUnion('kind', [
   op('observation', Observation),
@@ -82,9 +82,6 @@ export const SupportedChange = z.discriminatedUnion('kind', [
   op('goal', GoalSync),
   op('journalEntry', JournalSync),
 ]);
-
-/** Needs published catalogue and server scheduling (S5). */
-export const PendingKinds = ['taskCreate'] as const;
 
 /** Envelope check only; each change is validated on its own. */
 export const SyncRequest = z.strictObject({

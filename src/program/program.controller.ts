@@ -22,6 +22,7 @@ import { DATABASE, KEYS } from '../tokens';
 import { Outcome, ProgramService } from './program.service';
 import {
   EnrollmentChange,
+  EnrollmentCreate,
   HoldActivate,
   HoldRelease,
   TaskEvent,
@@ -66,6 +67,35 @@ export class ProgramController {
       case 'conflict':
         throw new ApiError(409, out.code, conflictMessage(out.code));
     }
+  }
+
+  /** C64: online creation with a client id; same rules as sync kind enrollment. */
+  @Post('enrollments')
+  @HttpCode(201)
+  create(
+    @Session() s: SessionContext,
+    @Body() body: unknown,
+    @Headers('idempotency-key') key: string,
+  ) {
+    const req = parse(EnrollmentCreate, body);
+    const operationId = uuidFromDigest(
+      this.keys.digest(
+        'operation',
+        'enrollment-create',
+        s.ownerId,
+        idempotencyKey(key),
+      ),
+    );
+    return this.run(s, (c) =>
+      this.program.upsertEnrollment(
+        c,
+        s.ownerId,
+        req.id,
+        operationId,
+        0,
+        req.enrollment,
+      ),
+    );
   }
 
   @Patch('enrollments/:id')
@@ -158,6 +188,8 @@ function conflictMessage(code: string): string {
       return 'No safety pause is active';
     case 'late_confirmation_required':
       return 'Confirm completing a task after its window';
+    case 'primary_enrollment_exists':
+      return 'Another program is already running; stop it first';
     default:
       return 'This change is not possible in the current state';
   }

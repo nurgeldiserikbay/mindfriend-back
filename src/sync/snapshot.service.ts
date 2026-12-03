@@ -36,13 +36,33 @@ const SOURCES: { kind: string; sql: string; diary?: boolean }[] = [
   {
     kind: 'enrollment',
     sql: `SELECT id, revision, jsonb_build_object('id', id, 'programId', program_id, 'version', version,
-            'state', state, 'safetyHold', safety_hold, 'revision', revision, 'holdEpoch', hold_epoch) AS payload
+            'state', state, 'safetyHold', safety_hold, 'revision', revision, 'holdEpoch', hold_epoch,
+            'locale', locale, 'timezone', timezone, 'pausedFrom', paused_from,
+            'plan', CASE WHEN stage IS NULL THEN NULL ELSE jsonb_build_object('stage', stage,
+              'taskCap', task_cap, 'availableStart', available_start, 'availableEnd', available_end,
+              'quietStart', quiet_start, 'quietEnd', quiet_end, 'startLocalDate', start_local_date::text,
+              'baselineStartLocalDate', baseline_start_local_date::text) END) AS payload
           FROM public.enrollment WHERE owner_id = $1`,
   },
   {
+    kind: 'enrollmentTransition',
+    sql: `SELECT id, revision, jsonb_build_object('enrollmentId', enrollment_id, 'kind', kind,
+            'from', from_value, 'to', to_value,
+            'occurredAt', to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')) AS payload
+          FROM public.enrollment_transition WHERE owner_id = $1`,
+  },
+  {
     kind: 'task',
-    sql: `SELECT id, revision, jsonb_build_object('id', id, 'cardId', card_id, 'localDate', local_date::text,
-            'status', effective_status, 'revision', revision) AS payload
+    sql: `SELECT id, revision, jsonb_build_object('id', id, 'enrollmentId', enrollment_id, 'cardId', card_id,
+            'sequence', sequence, 'localDate', local_date::text,
+            'status', CASE WHEN effective_status IN ('planned', 'in_progress') AND window_end IS NOT NULL
+              AND window_end <= now() THEN 'expired' ELSE effective_status END,
+            'effectiveStatus', effective_status, 'lastEventSequence', last_event_sequence,
+            'intendedTime', to_char(intended_time, 'HH24:MI'), 'timezone', timezone,
+            'offsetMinutes', offset_minutes,
+            'windowStart', to_char(window_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+            'windowEnd', to_char(window_end AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+            'revision', revision) AS payload
           FROM public.task_occurrence WHERE owner_id = $1`,
   },
   {
