@@ -490,9 +490,11 @@ export class ProgramService {
       case 'rescheduled': {
         if (terminal) return bad('invalid_transition');
         if (ended) return bad('reschedule_after_window');
-        const start = new Date(ev.windowStart!);
-        const end = new Date(ev.windowEnd!);
-        if (!(end > start)) return { kind: 'invalid', code: 'window_order' };
+        // Date-only reschedule (C69) clears the stored window.
+        const start = ev.windowStart ? new Date(ev.windowStart) : null;
+        const end = ev.windowEnd ? new Date(ev.windowEnd) : null;
+        if (start && end && !(end > start))
+          return { kind: 'invalid', code: 'window_order' };
         const zone = await c.query(
           'SELECT 1 FROM pg_catalog.pg_timezone_names WHERE name = $1',
           [ev.timezone],
@@ -504,8 +506,8 @@ export class ProgramService {
           [ownerId, taskId, start, end, ev.localDate, ev.timezone],
         );
         Object.assign(details, {
-          windowStart: ev.windowStart,
-          windowEnd: ev.windowEnd,
+          windowStart: ev.windowStart ?? null,
+          windowEnd: ev.windowEnd ?? null,
           localDate: ev.localDate,
           timezone: ev.timezone,
         });

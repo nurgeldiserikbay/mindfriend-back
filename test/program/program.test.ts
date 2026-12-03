@@ -340,29 +340,65 @@ describe('task events', () => {
       status: 'planned',
       revision: 2,
     });
+    // C69: date-only reschedule clears the window.
+    const dateOnly = await event(s, id, {
+      type: 'rescheduled',
+      expectedVersion: 2,
+      windowStart: null,
+      windowEnd: null,
+      localDate: '2027-01-03',
+      timezone: 'Asia/Almaty',
+    });
+    expect(dateOnly.body.data).toMatchObject({
+      localDate: '2027-01-03',
+      status: 'planned',
+      revision: 3,
+    });
+    const stored = await t.db.admin.query(
+      'SELECT window_start, window_end FROM public.task_occurrence WHERE id = $1',
+      [id],
+    );
+    expect(stored.rows[0]).toEqual({ window_start: null, window_end: null });
+    const half = await event(s, id, {
+      type: 'rescheduled',
+      expectedVersion: 3,
+      windowStart: '2027-01-04T08:00:00Z',
+      localDate: '2027-01-04',
+      timezone: 'Asia/Almaty',
+    });
+    expect(half.status).toBe(422);
+    const back = await event(s, id, {
+      type: 'rescheduled',
+      expectedVersion: 3,
+      windowStart: '2027-01-02T08:00:00Z',
+      windowEnd: '2027-01-02T09:00:00Z',
+      localDate: '2027-01-02',
+      timezone: 'Asia/Almaty',
+    });
+    expect(back.body.data.revision).toBe(4);
     const doneOp = randomUUID();
     await event(s, id, {
       type: 'done',
-      expectedVersion: 2,
+      expectedVersion: 4,
       operationId: doneOp,
     });
     const fix = await event(s, id, {
       type: 'corrected',
-      expectedVersion: 3,
+      expectedVersion: 5,
       correctedEventId: doneOp,
       correctedStatus: 'skipped',
     });
     expect(fix.body.data.status).toBe('skipped');
     const same = await event(s, id, {
       type: 'corrected',
-      expectedVersion: 4,
+      expectedVersion: 6,
       correctedEventId: doneOp,
       correctedStatus: 'skipped',
     });
     expect(same.body.error.code).toBe('correction_same_status');
     const foreign = await event(s, id, {
       type: 'corrected',
-      expectedVersion: 4,
+      expectedVersion: 6,
       correctedEventId: randomUUID(),
       correctedStatus: 'done',
     });

@@ -29,11 +29,16 @@ export const TaskEvent = z
     lateConfirmed: z.boolean().optional(),
     operationId: uuid,
   })
+  // C69: a reschedule carries the local date and timezone; the window is
+  // either fully set (timed) or fully absent (date only).
   .refine(
     (e) =>
       e.type !== 'rescheduled' ||
-      (!!e.windowStart && !!e.windowEnd && !!e.localDate && !!e.timezone),
-    { message: 'rescheduled needs window, local date and timezone' },
+      (!!e.localDate && !!e.timezone && !!e.windowStart === !!e.windowEnd),
+    {
+      message:
+        'rescheduled needs local date, timezone and a whole or no window',
+    },
   )
   .refine(
     (e) =>
