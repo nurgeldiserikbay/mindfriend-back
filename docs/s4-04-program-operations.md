@@ -54,8 +54,8 @@ free text) are rejected by strict schemas.
 `taskEvent` and `enrollmentChange` are now applied in `POST /v1/sync`. The
 nested `operationId` must equal the outer one and `expectedVersion` must equal
 `baseRevision` (SYNC-02); a later operation on the same entity in a batch
-after a failure is `conflict` (SYNC-04). `taskCreate` stays `invalid` until the
-published catalogue and server scheduling exist (S5).
+after a failure is `conflict` (SYNC-04). `enrollment`, `enrollmentTransition`
+and `taskCreate` are applied too (C24/C64, see `s4-06-enrollment-sync.md`).
 
 ## Contract gaps
 

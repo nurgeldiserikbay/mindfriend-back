@@ -13,6 +13,7 @@ export const EXPORT_KINDS = [
   'termsAcceptances',
   'goals',
   'enrollments',
+  'enrollmentTransitions',
   'tasks',
   'taskEvents',
   'observations',

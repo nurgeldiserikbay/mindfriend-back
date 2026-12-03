@@ -8,7 +8,13 @@ import { Database } from '../db/database';
 import type { SessionContext } from '../auth/auth.service';
 import { DATABASE, KEYS } from '../tokens';
 import { Outcome, ProgramService } from '../program/program.service';
-import { EnrollmentChange, TaskEvent } from '../program/schemas';
+import {
+  EnrollmentChange,
+  EnrollmentSync,
+  EnrollmentTransition,
+  OfflineTaskCreate,
+  TaskEvent,
+} from '../program/schemas';
 import {
   appendChange,
   consentState,
@@ -17,12 +23,7 @@ import {
   lockFeed,
 } from './feed';
 import { materialize } from './entities';
-import {
-  ConsentRequest,
-  PendingKinds,
-  SupportedChange,
-  SyncRequest,
-} from './schemas';
+import { ConsentRequest, SupportedChange, SyncRequest } from './schemas';
 
 export type SyncStatus =
   'applied' | 'duplicate' | 'conflict' | 'consent_revoked' | 'invalid';
@@ -30,7 +31,18 @@ export interface SyncResult {
   operationId: string;
   status: SyncStatus;
   revision: number | null;
+  code?: string;
+  canonicalId?: string;
 }
+
+/** Kinds handled by the program service (shared with direct routes). */
+const PROGRAM_KINDS = [
+  'taskEvent',
+  'enrollmentChange',
+  'enrollment',
+  'enrollmentTransition',
+  'taskCreate',
+];
 
 const PAGE = 100;
 const uuidRe =
@@ -175,17 +187,18 @@ export class SyncService {
     const result = (
       status: SyncStatus,
       revision: number | null = null,
+      extra: { code?: string; canonicalId?: string } = {},
     ): SyncResult => ({
       operationId: raw.operationId,
       status,
       revision,
+      ...extra,
     });
     // Dependent operations stop after a failure on the same entity (SYNC-04).
-    if (blocked.has(raw.entityId)) return result('conflict');
-    if (raw.kind === 'taskEvent' || raw.kind === 'enrollmentChange')
+    if (blocked.has(raw.entityId))
+      return result('conflict', null, { code: 'blocked' });
+    if (PROGRAM_KINDS.includes(raw.kind))
       return this.applyProgram(ownerId, raw, result);
-    if ((PendingKinds as readonly string[]).includes(raw.kind))
-      return result('invalid');
     const parsed = SupportedChange.safeParse(raw);
     if (!parsed.success) return result('invalid');
     const change = parsed.data;
@@ -236,46 +249,99 @@ export class SyncService {
   }
 
   /**
-   * taskEvent / enrollmentChange through the batch: nested operation id and
-   * expected version must equal the envelope (SYNC-02); the operation and
-   * its idempotency record are shared with the direct routes (SYNC-01).
+   * Program kinds through the batch: nested operation id and expected
+   * version must equal the envelope (SYNC-02); the operation and its
+   * idempotency record are shared with the direct routes (SYNC-01).
    */
   private async applyProgram(
     ownerId: string,
     raw: { operationId: string; entityId: string; kind: string },
-    result: (status: SyncStatus, revision?: number | null) => SyncResult,
+    result: (
+      status: SyncStatus,
+      revision?: number | null,
+      extra?: { code?: string; canonicalId?: string },
+    ) => SyncResult,
   ): Promise<SyncResult> {
     const env = raw as typeof raw & {
       baseRevision?: unknown;
       payload?: unknown;
     };
-    const parsed =
-      raw.kind === 'taskEvent'
-        ? TaskEvent.safeParse(env.payload)
-        : EnrollmentChange.safeParse(env.payload);
-    if (!parsed.success || !uuidRe.test(raw.entityId)) return result('invalid');
-    const payload = parsed.data;
-    if (payload.expectedVersion !== env.baseRevision) return result('invalid');
-    if (
-      raw.kind === 'taskEvent' &&
-      (payload as TaskEvent).operationId !== raw.operationId
-    ) {
+    if (!uuidRe.test(raw.entityId)) return result('invalid');
+    const base = env.baseRevision;
+    if (typeof base !== 'number' || !Number.isInteger(base) || base < 0)
       return result('invalid');
+    let run: (c: PoolClient) => Promise<Outcome<unknown>>;
+    switch (raw.kind) {
+      case 'taskEvent': {
+        const p = TaskEvent.safeParse(env.payload);
+        if (!p.success) return result('invalid');
+        if (p.data.expectedVersion !== base) return result('invalid');
+        if (p.data.operationId !== raw.operationId) return result('invalid');
+        run = (c) => this.program.taskEvent(c, ownerId, raw.entityId, p.data);
+        break;
+      }
+      case 'enrollmentChange': {
+        const p = EnrollmentChange.safeParse(env.payload);
+        if (!p.success) return result('invalid');
+        if (p.data.expectedVersion !== base) return result('invalid');
+        run = (c) =>
+          this.program.changeEnrollment(
+            c,
+            ownerId,
+            raw.entityId,
+            raw.operationId,
+            p.data,
+          );
+        break;
+      }
+      case 'enrollment': {
+        const p = EnrollmentSync.safeParse(env.payload);
+        if (!p.success) return result('invalid');
+        run = (c) =>
+          this.program.upsertEnrollment(
+            c,
+            ownerId,
+            raw.entityId,
+            raw.operationId,
+            base,
+            p.data,
+          );
+        break;
+      }
+      case 'enrollmentTransition': {
+        const p = EnrollmentTransition.safeParse(env.payload);
+        if (!p.success) return result('invalid');
+        run = (c) =>
+          this.program.appendTransition(
+            c,
+            ownerId,
+            raw.entityId,
+            raw.operationId,
+            base,
+            p.data,
+          );
+        break;
+      }
+      default: {
+        const p = OfflineTaskCreate.safeParse(env.payload);
+        if (!p.success) return result('invalid');
+        run = (c) =>
+          this.program.createTask(
+            c,
+            ownerId,
+            raw.entityId,
+            raw.operationId,
+            base,
+            p.data,
+          );
+      }
     }
     const out: Outcome<unknown> = await this.db.asOwner(ownerId, async (c) => {
       await lockFeed(c, ownerId);
       if (!(await consentState(c, ownerId)).sync) {
         return { kind: 'invalid', code: 'consent_revoked' };
       }
-      return raw.kind === 'taskEvent'
-        ? this.program.taskEvent(c, ownerId, raw.entityId, payload as TaskEvent)
-        : this.program.changeEnrollment(
-            c,
-            ownerId,
-            raw.entityId,
-            raw.operationId,
-            payload as EnrollmentChange,
-          );
+      return run(c);
     });
     switch (out.kind) {
       case 'applied':
@@ -283,13 +349,18 @@ export class SyncService {
       case 'duplicate':
         return result('duplicate', out.revision);
       case 'conflict':
-        return result('conflict', out.revision);
+        return result('conflict', out.revision, {
+          code: out.code,
+          ...(out.canonicalId ? { canonicalId: out.canonicalId } : {}),
+        });
       case 'invalid':
-        return result(
-          out.code === 'consent_revoked' ? 'consent_revoked' : 'invalid',
-        );
+        return out.code === 'consent_revoked'
+          ? result('consent_revoked')
+          : result('invalid', null, { code: out.code });
+      case 'mismatch':
+        return result('invalid', null, { code: 'idempotency_mismatch' });
       default:
-        return result('invalid');
+        return result('invalid', null, { code: 'not_found' });
     }
   }
 
