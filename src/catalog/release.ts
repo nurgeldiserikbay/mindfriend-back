@@ -7,6 +7,46 @@ const locale = z.enum(['ru', 'kk', 'en']);
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const time = z.iso.datetime();
 
+const cardId = z.string().regex(/^[A-Z0-9_-]{1,32}$/);
+/** Plain text as the admin service accepts it: no markup, no control
+ * characters other than a line break, no outer whitespace. */
+const text = (max: number) =>
+  z
+    .string()
+    .min(1)
+    .max(max)
+    .refine(
+      (v) =>
+        v === v.trim() &&
+        ![...v].some((ch) => {
+          const c = ch.codePointAt(0)!;
+          return (
+            (c < 0x20 && c !== 0x0a) || c === 0x7f || ch === '<' || ch === '>'
+          );
+        }),
+    );
+
+/** C56/C60: card body inside the signed package (admin CardBody). */
+export const CardBody = z
+  .strictObject({
+    id: cardId,
+    number: z.number().int().min(1).max(100),
+    stage: z.enum(['selection', 'practice', 'consolidation', 'maintenance']),
+    methodId: z.string().regex(/^M[0-9]{2}$/),
+    title: text(200),
+    instruction: text(2000),
+    completionArtifact: text(200),
+    durationMin: z.number().int().min(1).max(120),
+    durationMax: z.number().int().min(1).max(120),
+    sourceIds: z.array(z.string().regex(/^E[0-9]{2}$/)).max(20),
+  })
+  .refine(
+    (c) =>
+      c.durationMax >= c.durationMin &&
+      new Set(c.sourceIds).size === c.sourceIds.length,
+  );
+export type CardBody = z.infer<typeof CardBody>;
+
 export const CatalogDocument = z.strictObject({
   format: z.literal('mindfriend.catalog/1'),
   sequence: z.number().int().positive(),
@@ -15,18 +55,28 @@ export const CatalogDocument = z.strictObject({
   keyId: z.string().regex(/^[a-z0-9-]{1,64}$/),
   packages: z
     .array(
-      z.strictObject({
-        programId,
-        locale,
-        version: z.number().int().positive(),
-        draftId: z.uuid(),
-        contentHash: hash,
-        manifestHash: hash,
-        title: z.string().min(1).max(200),
-        cardIds: z.array(z.string().regex(/^[A-Z0-9_-]{1,32}$/)).max(100),
-        publishedAt: time,
-        approvalExpiresAt: time,
-      }),
+      z
+        .strictObject({
+          programId,
+          locale,
+          version: z.number().int().positive(),
+          draftId: z.uuid(),
+          contentHash: hash,
+          manifestHash: hash,
+          title: z.string().min(1).max(200),
+          cardIds: z.array(cardId).max(100),
+          cards: z.array(CardBody).max(100).optional(),
+          publishedAt: time,
+          approvalExpiresAt: time,
+        })
+        // Bodies, when present, are exactly the listed cards in order.
+        .refine(
+          (p) =>
+            p.cards === undefined ||
+            (p.cards.length === p.cardIds.length &&
+              p.cards.every((c, i) => c.id === p.cardIds[i]) &&
+              new Set(p.cards.map((c) => c.number)).size === p.cards.length),
+        ),
     )
     .max(1000),
   revocations: z
