@@ -28,6 +28,10 @@ export const EnrollRequest = z.strictObject({
   termsVersion: z.string().min(1).max(64),
   accepted: z.literal(true),
 });
+export const StepUpVerifyRequest = z.strictObject({
+  challengeId: uuid,
+  code: z.string().regex(/^[0-9]{6}$/),
+});
 export const RefreshRequest = z.strictObject({
   refreshToken: z.string().min(32).max(128),
   deviceId: uuid,
@@ -441,6 +445,115 @@ export class AuthService {
       );
     }
     throw Errors.invalidOrExpired();
+  }
+
+  /**
+   * C65: e-mail code to the session's own account; with it the same session
+   * regains recent authentication for export, deletion and session revoke.
+   */
+  async stepUpChallenge(s: SessionContext, key: string, network: string) {
+    this.limit(this.challengeLimiter, network);
+    const request = this.keys.digest(
+      'request',
+      'step-up-challenge',
+      s.sessionId,
+      s.deviceId,
+    );
+    const { keyDigest, hit } = await this.replay(
+      'challenge',
+      key,
+      s.deviceId,
+      request,
+    );
+    if (hit) return hit as { challengeId: string; expiresAt: string };
+    const challengeId = randomUUID();
+    const code = otpCode();
+    const r = await this.db.auth.query<{
+      status: string;
+      email_ciphertext: Buffer | null;
+      expires_at: Date | null;
+      retry_after: number;
+    }>(
+      'SELECT * FROM public.auth_step_up_challenge($1, $2, $3, $4, $5::interval, $6::interval, $7)',
+      [
+        s.sessionId,
+        s.deviceId,
+        challengeId,
+        this.keys.digest('otp', challengeId, code),
+        AuthPolicy.otpTtl,
+        AuthPolicy.resendCooldown,
+        AuthPolicy.deviceChallengesPerHour,
+      ],
+    );
+    const row = r.rows[0]!;
+    if (row.status === 'throttled') throw Errors.throttled(row.retry_after);
+    if (row.status !== 'ok') throw Errors.unauthenticated();
+    try {
+      await this.mailer.sendCode(
+        this.keys.open(row.email_ciphertext!, 'email').toString(),
+        code,
+      );
+    } catch {
+      this.log.warn('otp_delivery_failed');
+    }
+    const result = { challengeId, expiresAt: iso(row.expires_at!) };
+    await this.remember(
+      'challenge',
+      keyDigest,
+      request,
+      result,
+      AuthPolicy.challengeReplayTtl,
+    );
+    return result;
+  }
+
+  async stepUpVerify(
+    s: SessionContext,
+    body: unknown,
+    key: string,
+    network: string,
+  ) {
+    const req = parse(StepUpVerifyRequest, body);
+    this.limit(this.verifyLimiter, network);
+    const request = this.keys.digest(
+      'request',
+      'step-up-verify',
+      s.sessionId,
+      s.deviceId,
+      req.challengeId,
+      req.code,
+    );
+    const { keyDigest, hit } = await this.replay(
+      'verify',
+      key,
+      s.deviceId,
+      request,
+    );
+    if (hit) return hit as { recentAuthAt: string };
+    const r = await this.db.auth.query<{
+      status: string;
+      recent_auth_at: Date | null;
+    }>('SELECT * FROM public.auth_step_up_verify($1, $2, $3, $4, $5)', [
+      s.sessionId,
+      s.deviceId,
+      req.challengeId,
+      this.keys.digest('otp', req.challengeId, req.code),
+      AuthPolicy.otpMaxAttempts,
+    ]);
+    const row = r.rows[0]!;
+    if (row.status === 'unauthenticated') throw Errors.unauthenticated();
+    // Not 401: the session itself stays valid, only the code failed.
+    if (row.status !== 'ok')
+      throw Errors.conflict('invalid_code', 'Invalid or expired code');
+    const result = { recentAuthAt: iso(row.recent_auth_at!) };
+    await this.remember(
+      'verify',
+      keyDigest,
+      request,
+      result,
+      AuthPolicy.retryWindow,
+    );
+    return result;
   }
 
   async check(sessionId: string, deviceId: string): Promise<string | null> {

@@ -70,6 +70,33 @@ export class AuthController {
     return { data: { ok: true } };
   }
 
+  @Post('auth/step-up/challenge')
+  @HttpCode(200)
+  @UseGuards(SessionGuard)
+  async stepUpChallenge(
+    @Session() s: SessionContext,
+    @Headers('idempotency-key') key: string,
+    @Ip() ip: string,
+  ) {
+    return {
+      data: await this.auth.stepUpChallenge(s, idempotencyKey(key), ip),
+    };
+  }
+
+  @Post('auth/step-up/verify')
+  @HttpCode(200)
+  @UseGuards(SessionGuard)
+  async stepUpVerify(
+    @Session() s: SessionContext,
+    @Body() body: unknown,
+    @Headers('idempotency-key') key: string,
+    @Ip() ip: string,
+  ) {
+    return {
+      data: await this.auth.stepUpVerify(s, body, idempotencyKey(key), ip),
+    };
+  }
+
   @Get('me/sessions')
   @UseGuards(SessionGuard)
   async sessions(@Session() s: SessionContext) {
