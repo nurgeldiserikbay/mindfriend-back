@@ -167,8 +167,24 @@ UPDATE, DELETE and TRUNCATE for everyone, owner included. Appends are
 serialized with an advisory lock and verify the whole chain first; an
 unmigrated database is `ledger_missing`, never an empty ledger. The file
 ledger (`LEDGER_PATH`) is for development and tests; production refuses it.
-Pruning entries past `retain_until` would break the chain and is not built:
-it needs a checkpoint design.
+
+Pruning (doc 50: the ledger is kept until every affected backup expired,
+then removed), ledger migration `0002_checkpoint_pruning.sql`:
+`npm run ledger:prune` (`LEDGER_DATABASE_URL_PRUNER`, login
+`mf_ledger_pruner`, roles var `ledger_pruner_pw`; schedule daily) removes
+the longest prefix of entries whose `retain_until` has passed, in one
+transaction with a new checkpoint. A checkpoint stores the sequence and MAC
+of the last entry it covers, is HMAC'd and chained to the previous
+checkpoint, and is never removed; it holds no owner id. The remaining chain
+is verified from the newest checkpoint, and sequences continue after it.
+The database enforces the rule as well: only the pruner may DELETE, only
+entries covered by a checkpoint and past `retain_until` by the database's
+own clock; a checkpoint must anchor on an existing entry and move forward;
+nobody may UPDATE. The restore gate refuses a backup whose watermark is
+older than the newest checkpoint (`ledger_pruned_past_backup`): such a
+backup is past retention and must not be restored. `retain_until`
+(`LifecyclePolicy.ledgerRetainMs`) must therefore cover the backup
+retention period; both values still need owner/legal approval.
 
 ## Restore gate
 
@@ -191,8 +207,7 @@ DR17.
 
 ## Still open
 
-- Atomic cutover/fencing mechanism (doc 53); ledger pruning after
-  `retain_until` (needs a chain checkpoint).
+- Atomic cutover/fencing mechanism (doc 53).
 - DR02 (purpose consent revocation replay) needs consent revocations in the
   ledger; today a restore re-revokes sessions, so the client re-syncs consent
   state before any upload.

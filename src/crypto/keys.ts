@@ -27,7 +27,8 @@ export type DigestPurpose =
   | 'network'
   | 'cursor'
   | 'payload'
-  | 'ledger';
+  | 'ledger'
+  | 'ledger_checkpoint';
 
 export class Keys {
   private readonly digestKey: Buffer;

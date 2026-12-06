@@ -5,8 +5,13 @@ import { Client, Pool } from 'pg';
 import { loadConfig } from '../../src/config';
 import { Keys } from '../../src/crypto/keys';
 import { loadMigrations, migrate } from '../../src/db/migrate';
-import { LedgerError, PostgresDeletionLedger } from '../../src/recovery/ledger';
+import {
+  LedgerError,
+  PostgresDeletionLedger,
+  pruneLedger,
+} from '../../src/recovery/ledger';
 import { LEDGER_MIGRATIONS_DIR } from '../../src/recovery/ledger-migrate-cli';
+import { restoreGate } from '../../src/recovery/restore';
 import { DELETION_LEDGER } from '../../src/tokens';
 import { signUp } from '../auth/helpers';
 import { ADMIN_URL, createTestApp, TestApp } from '../support/harness';
@@ -34,6 +39,8 @@ async function createLedgerDb() {
       `ledger_migrator_pw=${PW}`,
       '-v',
       `ledger_writer_pw=${PW}`,
+      '-v',
+      `ledger_pruner_pw=${PW}`,
       '-f',
       join(__dirname, '..', '..', 'db', 'ledger-roles.sql'),
     ],
@@ -49,12 +56,14 @@ async function createLedgerDb() {
   await root.end();
   const migratorUrl = url('mf_ledger_migrator', name);
   const writerUrl = url('mf_ledger_writer', name);
+  const prunerUrl = url('mf_ledger_pruner', name);
   const su = new URL(ADMIN_URL);
   su.pathname = `/${name}`;
   return {
     name,
     migratorUrl,
     writerUrl,
+    prunerUrl,
     superUrl: su.toString(),
     async drop() {
       const c = new Client({ connectionString: ADMIN_URL });
@@ -73,7 +82,7 @@ beforeAll(async () => {
   db = await createLedgerDb();
   expect(
     await migrate(db.migratorUrl, loadMigrations(LEDGER_MIGRATIONS_DIR)),
-  ).toEqual([1]);
+  ).toEqual([1, 2]);
   pool = new Pool({ connectionString: db.writerUrl, max: 8 });
   su = new Client({ connectionString: db.superUrl });
   await su.connect();
@@ -250,5 +259,159 @@ describe('C68 account deletion writes the separate ledger', () => {
       [s.accountId],
     );
     expect(row.rows).toHaveLength(1);
+  });
+});
+
+describe('C68 pruning behind a chain checkpoint (doc 50)', () => {
+  let own: LedgerDb;
+  let writer: Pool;
+  let pruner: Pool;
+  let root: Client;
+  const at = (days: number) => new Date(Date.now() + days * 86400_000);
+  const past = (ownerId = randomUUID()) => ({
+    ownerId,
+    requestedAt: at(-400).toISOString(),
+    retainUntil: at(-10).toISOString(),
+  });
+
+  beforeAll(async () => {
+    own = await createLedgerDb();
+    await migrate(own.migratorUrl, loadMigrations(LEDGER_MIGRATIONS_DIR));
+    writer = new Pool({ connectionString: own.writerUrl, max: 2 });
+    pruner = new Pool({ connectionString: own.prunerUrl, max: 2 });
+    root = new Client({ connectionString: own.superUrl });
+    await root.connect();
+  });
+  afterAll(async () => {
+    await writer.end();
+    await pruner.end();
+    await root.end();
+    await own.drop();
+  });
+
+  test('prunes only the expired prefix; the rest stays a verified chain', async () => {
+    const ledger = new PostgresDeletionLedger(writer, keys);
+    await ledger.append(past());
+    await ledger.append(past());
+    // Still retained for two seconds.
+    await ledger.append({
+      ...entry(),
+      retainUntil: at(2 / 86400).toISOString(),
+    });
+    await ledger.append(past()); // expired, but behind a retained entry
+    const r = await pruneLedger(pruner, keys);
+    expect(r).toEqual({
+      checkpoint: 1,
+      throughSeq: 2,
+      pruned: 2,
+      remaining: 2,
+    });
+    const state = await ledger.readState();
+    expect(state.checkpoint?.throughSeq).toBe(2);
+    expect(state.entries.map((e) => e.seq)).toEqual([3, 4]);
+    // Nothing more to prune until entry 3 expires; a second run is a no-op.
+    expect((await pruneLedger(pruner, keys)).pruned).toBe(0);
+    // Once entry 3 expires (the database checks its own clock too), a second
+    // checkpoint chains to the first.
+    await new Promise((r) => setTimeout(r, 2500));
+    const later = await pruneLedger(pruner, keys);
+    expect(later).toEqual({
+      checkpoint: 2,
+      throughSeq: 4,
+      pruned: 2,
+      remaining: 0,
+    });
+    // Appends continue the sequence after the checkpoint.
+    const next = await ledger.append(entry());
+    expect(next.seq).toBe(5);
+    expect((await ledger.read()).map((e) => e.seq)).toEqual([5]);
+  });
+
+  test('only the pruner may delete, and only covered, expired entries; nobody may update', async () => {
+    await expect(
+      writer.query('DELETE FROM public.deletion_ledger_entry'),
+    ).rejects.toMatchObject({ code: '42501' });
+    await expect(
+      writer.query(
+        "INSERT INTO public.deletion_ledger_checkpoint(n, through_seq, through_mac, prev, mac) VALUES (9, 9, $1, '', $1)",
+        ['A'.repeat(43)],
+      ),
+    ).rejects.toMatchObject({ code: '42501' });
+    // Entry 5 is retained and not covered by a checkpoint.
+    await expect(
+      pruner.query('DELETE FROM public.deletion_ledger_entry WHERE seq = 5'),
+    ).rejects.toThrow(/append-only/);
+    await expect(
+      pruner.query(
+        'UPDATE public.deletion_ledger_entry SET retain_until = retain_until',
+      ),
+    ).rejects.toMatchObject({ code: '42501' });
+    await expect(
+      root.query('DELETE FROM public.deletion_ledger_checkpoint'),
+    ).rejects.toThrow(/append-only/);
+  });
+
+  test('a checkpoint must anchor on a real entry and move forward', async () => {
+    const e5 = (await new PostgresDeletionLedger(writer, keys).read())[0]!;
+    await expect(
+      pruner.query(
+        "INSERT INTO public.deletion_ledger_checkpoint(n, through_seq, through_mac, prev, mac) VALUES (3, 5, $1, '', $1)",
+        ['B'.repeat(43)],
+      ),
+    ).rejects.toThrow(/anchor/);
+    await expect(
+      pruner.query(
+        "INSERT INTO public.deletion_ledger_checkpoint(n, through_seq, through_mac, prev, mac) VALUES (2, 5, $1, '', $1)",
+        [e5.mac],
+      ),
+    ).rejects.toThrow(/forward/);
+  });
+
+  test('a forged checkpoint breaks verification', async () => {
+    const ledger = new PostgresDeletionLedger(writer, keys);
+    await root.query(
+      'ALTER TABLE public.deletion_ledger_checkpoint DISABLE TRIGGER USER',
+    );
+    try {
+      await root.query(
+        'UPDATE public.deletion_ledger_checkpoint SET through_mac = $1 WHERE n = 2',
+        ['C'.repeat(43)],
+      );
+      await expect(ledger.read()).rejects.toThrow(
+        new LedgerError('ledger_integrity'),
+      );
+    } finally {
+      await root.query(
+        'ALTER TABLE public.deletion_ledger_checkpoint ENABLE TRIGGER USER',
+      );
+    }
+  });
+});
+
+describe('C68 restore gate and pruned entries', () => {
+  const fakePool = (ledgerSeq: number) =>
+    ({
+      query: () => Promise.resolve({ rows: [{ ledger_seq: ledgerSeq }] }),
+    }) as unknown as Pool;
+  const ledger = (throughSeq: number) => ({
+    append: () => Promise.reject(new Error('unused')),
+    read: () => Promise.resolve([]),
+    readState: () =>
+      Promise.resolve({
+        checkpoint: {
+          n: 1,
+          throughSeq,
+          throughMac: 'A'.repeat(43),
+          prev: '',
+          mac: 'B'.repeat(43),
+        },
+        entries: [],
+      }),
+  });
+
+  test('a backup older than the checkpoint is refused before any change', async () => {
+    await expect(restoreGate(fakePool(2), ledger(5))).rejects.toThrow(
+      'ledger_pruned_past_backup',
+    );
   });
 });
