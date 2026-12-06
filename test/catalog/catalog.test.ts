@@ -1,6 +1,6 @@
 import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { Pool } from 'pg';
-import { importRelease } from '../../src/catalog/import';
+import { importRelease, parseKeys } from '../../src/catalog/import';
 import {
   CatalogDocument,
   ReleaseError,
@@ -262,5 +262,59 @@ describe('import and distribution', () => {
     } finally {
       await user.end();
     }
+  });
+});
+
+describe('INF07 content key revocation', () => {
+  const BOTH = { 'k-1': spki(kp), 'k-2': spki(other) };
+
+  test('a release may not revoke its own signing key; an empty list is malformed', () => {
+    expect(() =>
+      verifyRelease(KEYS, signed(doc(1, { revokedKeyIds: ['k-1'] }))),
+    ).toThrow(new ReleaseError('revoked_key'));
+    expect(() =>
+      verifyRelease(KEYS, signed(doc(1, { revokedKeyIds: [] }))),
+    ).toThrow(new ReleaseError('malformed_body'));
+  });
+
+  test('once a release revokes a key, releases signed with it are refused for good', async () => {
+    const r = await importRelease(
+      pool,
+      BOTH,
+      signed(
+        doc(7, { keyId: 'k-2', revokedKeyIds: ['k-1'], packages: [] }),
+        other,
+        'k-2',
+      ),
+    );
+    expect(r.sequence).toBe(7);
+    await expect(
+      importRelease(pool, BOTH, signed(doc(8, { packages: [] }))),
+    ).rejects.toEqual(new ReleaseError('revoked_key'));
+    const ok = await importRelease(
+      pool,
+      BOTH,
+      signed(
+        doc(9, { keyId: 'k-2', revokedKeyIds: ['k-1'], packages: [] }),
+        other,
+        'k-2',
+      ),
+    );
+    expect(ok.sequence).toBe(9);
+  });
+
+  test('CONTENT_PUBLIC_KEYS accepts the admin keyring form and drops revoked keys', () => {
+    expect(
+      parseKeys(
+        JSON.stringify({
+          'k-1': { spki: 'A', status: 'revoked' },
+          'k-2': { spki: 'B', status: 'active' },
+          'k-3': 'C',
+        }),
+      ),
+    ).toEqual({ 'k-2': 'B', 'k-3': 'C' });
+    expect(() =>
+      parseKeys(JSON.stringify({ 'k-1': { spki: 'A', status: 'x' } })),
+    ).toThrow();
   });
 });

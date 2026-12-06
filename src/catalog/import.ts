@@ -28,6 +28,13 @@ export async function importRelease(
     ).rows[0]!.seq;
     if (last !== null && doc.sequence <= last)
       throw new ReleaseError('stale_sequence');
+    // INF07: a key once revoked by any accepted release never signs again.
+    const revokedKey = await c.query(
+      `SELECT 1 FROM public.catalog_release
+        WHERE (body::jsonb -> 'revokedKeyIds') ? $1 LIMIT 1`,
+      [release.keyId],
+    );
+    if (revokedKey.rowCount) throw new ReleaseError('revoked_key');
     await c.query(
       `INSERT INTO public.catalog_release(sequence, body, signature, key_id, issued_at, expires_at)
        VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -112,14 +119,35 @@ export async function importRelease(
   }
 }
 
+/**
+ * `CONTENT_PUBLIC_KEYS`: `{"<key id>": "<spki base64>"}` or the admin keyring
+ * form `{"<key id>": {"spki": "...", "status": "..."}}`; revoked keys are
+ * dropped (INF07).
+ */
 export function parseKeys(raw: string | undefined): Record<string, string> {
   if (!raw) throw new Error('CONTENT_PUBLIC_KEYS is required');
   const v = JSON.parse(raw) as unknown;
   if (!v || typeof v !== 'object' || Array.isArray(v))
     throw new Error('CONTENT_PUBLIC_KEYS must be an object');
+  const out: Record<string, string> = {};
   for (const [k, x] of Object.entries(v)) {
-    if (!/^[a-z0-9-]{1,64}$/.test(k) || typeof x !== 'string')
+    if (!/^[a-z0-9-]{1,64}$/.test(k))
       throw new Error('bad CONTENT_PUBLIC_KEYS entry');
+    if (typeof x === 'string') {
+      out[k] = x;
+    } else if (
+      x &&
+      typeof x === 'object' &&
+      typeof (x as { spki?: unknown }).spki === 'string' &&
+      ['active', 'next', 'retired', 'revoked'].includes(
+        (x as { status?: string }).status ?? '',
+      )
+    ) {
+      const e = x as { spki: string; status: string };
+      if (e.status !== 'revoked') out[k] = e.spki;
+    } else {
+      throw new Error('bad CONTENT_PUBLIC_KEYS entry');
+    }
   }
-  return v as Record<string, string>;
+  return out;
 }

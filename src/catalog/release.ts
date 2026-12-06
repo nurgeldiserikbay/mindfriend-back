@@ -90,6 +90,12 @@ export const CatalogDocument = z.strictObject({
       }),
     )
     .max(10000),
+  /** INF07/ADR-30: content keys revoked for good; absent when none. */
+  revokedKeyIds: z
+    .array(z.string().regex(/^[a-z0-9-]{1,64}$/))
+    .min(1)
+    .max(100)
+    .optional(),
 });
 export type CatalogDocument = z.infer<typeof CatalogDocument>;
 
@@ -140,6 +146,9 @@ export function verifyRelease(
   if (canonicalJson(doc.data) !== r.data.body)
     throw new ReleaseError('not_canonical');
   if (doc.data.keyId !== r.data.keyId) throw new ReleaseError('key_mismatch');
+  if (doc.data.revokedKeyIds?.includes(doc.data.keyId)) {
+    throw new ReleaseError('revoked_key');
+  }
   if (Date.parse(doc.data.expiresAt) <= Date.parse(doc.data.issuedAt)) {
     throw new ReleaseError('malformed_body');
   }
