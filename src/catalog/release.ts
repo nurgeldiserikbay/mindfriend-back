@@ -1,4 +1,4 @@
-import { createPublicKey, verify } from 'node:crypto';
+import { createHash, createPublicKey, verify } from 'node:crypto';
 import { z } from 'zod';
 import { canonicalJson } from '../common/canonical';
 
@@ -46,6 +46,57 @@ export const CardBody = z
       new Set(c.sourceIds).size === c.sourceIds.length,
   );
 export type CardBody = z.infer<typeof CardBody>;
+
+const https = z
+  .string()
+  .max(500)
+  .refine((v) => {
+    try {
+      const u = new URL(v);
+      return u.protocol === 'https:' && !u.username && !u.password;
+    } catch {
+      return false;
+    }
+  });
+const date = z.iso.date();
+
+/** A10/doc 55: one safety resource row, as the admin service signs it. */
+export const SafetyEntry = z
+  .strictObject({
+    country: z.string().regex(/^[A-Z]{2}$/),
+    id: z.string().regex(/^[a-z0-9-]{1,64}$/),
+    kind: z.enum(['emergency', 'helpline', 'text', 'web', 'guidance']),
+    locale,
+    label: text(200),
+    contact: z.string().min(1).max(500).nullable(),
+    hours: text(200).nullable(),
+    sourceUrl: https,
+    verifiedAt: date.nullable(),
+    expiresAt: date.nullable(),
+    reviewStatus: z.enum(['pending', 'approved', 'retired']),
+  })
+  .refine(
+    (e) =>
+      (e.kind === 'guidance') === (e.contact === null) &&
+      (e.kind !== 'web' || https.safeParse(e.contact).success) &&
+      (e.reviewStatus !== 'approved' ||
+        (e.verifiedAt !== null &&
+          e.expiresAt !== null &&
+          e.expiresAt > e.verifiedAt)),
+  );
+
+export const SafetyDirectory = z
+  .strictObject({
+    revision: z.number().int().positive(),
+    contentHash: hash,
+    publishedAt: time,
+    entries: z.array(SafetyEntry).max(500),
+  })
+  .refine(
+    (d) =>
+      new Set(d.entries.map((e) => `${e.country}|${e.id}|${e.locale}`)).size ===
+      d.entries.length,
+  );
 
 export const CatalogDocument = z.strictObject({
   format: z.literal('mindfriend.catalog/1'),
@@ -96,6 +147,8 @@ export const CatalogDocument = z.strictObject({
     .min(1)
     .max(100)
     .optional(),
+  /** A10: the published safety resource directory; absent before the first. */
+  safetyDirectory: SafetyDirectory.optional(),
 });
 export type CatalogDocument = z.infer<typeof CatalogDocument>;
 
@@ -146,6 +199,14 @@ export function verifyRelease(
   if (canonicalJson(doc.data) !== r.data.body)
     throw new ReleaseError('not_canonical');
   if (doc.data.keyId !== r.data.keyId) throw new ReleaseError('key_mismatch');
+  const dir = doc.data.safetyDirectory;
+  if (
+    dir &&
+    createHash('sha256').update(canonicalJson(dir.entries)).digest('hex') !==
+      dir.contentHash
+  ) {
+    throw new ReleaseError('malformed_body');
+  }
   if (doc.data.revokedKeyIds?.includes(doc.data.keyId)) {
     throw new ReleaseError('revoked_key');
   }

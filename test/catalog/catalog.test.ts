@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { Pool } from 'pg';
 import { importRelease, parseKeys } from '../../src/catalog/import';
 import {
@@ -316,5 +316,49 @@ describe('INF07 content key revocation', () => {
     expect(() =>
       parseKeys(JSON.stringify({ 'k-1': { spki: 'A', status: 'x' } })),
     ).toThrow();
+  });
+});
+
+describe('A10 safety directory in the signed release', () => {
+  const entry = (over: Record<string, unknown> = {}) => ({
+    country: 'KZ',
+    id: 'test-1',
+    kind: 'emergency' as const,
+    locale: 'ru' as const,
+    label: 'Тестовая запись',
+    contact: '000',
+    hours: null,
+    sourceUrl: 'https://example.test',
+    verifiedAt: null,
+    expiresAt: null,
+    reviewStatus: 'pending' as const,
+    ...over,
+  });
+  const dir = (entries: object[], hash?: string) => ({
+    revision: 1,
+    contentHash:
+      hash ?? createHash('sha256').update(canonicalJson(entries)).digest('hex'),
+    publishedAt: new Date().toISOString(),
+    entries,
+  });
+  const withDir = (d: object) =>
+    signed(doc(1, { safetyDirectory: d } as Partial<CatalogDocument>));
+
+  test('a directory whose hash matches its entries verifies', () => {
+    const r = verifyRelease(KEYS, withDir(dir([entry()])));
+    expect(r.safetyDirectory?.entries).toHaveLength(1);
+  });
+
+  test.each([
+    ['hash mismatch', dir([entry()], 'f'.repeat(64))],
+    ['guidance with a contact', dir([entry({ kind: 'guidance' })])],
+    ['approved without dates', dir([entry({ reviewStatus: 'approved' })])],
+    ['http source', dir([entry({ sourceUrl: 'http://example.test' })])],
+    ['duplicate row', dir([entry(), entry()])],
+    ['unknown field', dir([entry({ extra: 1 })])],
+  ])('%s is refused', (_n, d) => {
+    expect(() => verifyRelease(KEYS, withDir(d))).toThrow(
+      new ReleaseError('malformed_body'),
+    );
   });
 });
